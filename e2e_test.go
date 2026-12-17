@@ -147,3 +147,104 @@ func TestAgainstDiveServe(t *testing.T) {
 		t.Fatalf("unknown run: %v", err)
 	}
 }
+
+func TestAnswerAgainstDiveServe(t *testing.T) {
+	upstream := os.Getenv("DIVE_E2E_URL")
+	if upstream == "" {
+		t.Skip("set DIVE_E2E_URL to a dive serve --dev-key with an approve plan, and DIVE_DEV_KEY to its key")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	signer, err := token.DevSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := dive.NewClient(upstream)
+	read, err := signer.Reader(token.ReadClaims{Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Plan(ctx, read, "approve"); err != nil {
+		t.Skipf("no approve plan, so this dive serve predates answers (run mise run e2e with DIVE_BIN set to a dive built from main): %v", err)
+	}
+	start, _, err := signer.Start(token.StartClaims{Plan: "approve", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := client.Start(ctx, start, "approve", map[string]string{"name": "ada"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := client.Wait(ctx, read, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Status != dive.StatusSuspended || view.Question == nil || view.Question.Path != "step:approve" || view.Question.Prompt != "Greet ada?" {
+		t.Fatalf("view %+v question %+v", view, view.Question)
+	}
+	if _, err := dive.Result[map[string]any](view); !errors.Is(err, dive.ErrSuspended) {
+		t.Fatalf("result of a suspended run: %v", err)
+	}
+	var api *dive.APIError
+	otherRun, _, err := signer.Start(token.StartClaims{Plan: "approve", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Answer(ctx, otherRun, run.ID, view.Question.Path, map[string]bool{"ok": true})
+	if !errors.As(err, &api) || api.Code != dive.CodeForbidden {
+		t.Fatalf("an answer with a token whose jti isn't the run's: %v", err)
+	}
+	bob, err := signer.Answer(token.AnswerClaims{RunID: run.ID, Plan: view.Plan, Tenant: "acme", User: "bob@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Answer(ctx, bob, run.ID, view.Question.Path, map[string]bool{"ok": true})
+	if !errors.As(err, &api) || api.Code != dive.CodeForbidden {
+		t.Fatalf("an answer from another user: %v", err)
+	}
+	fresh, err := signer.Answer(token.AnswerClaims{RunID: run.ID, Plan: view.Plan, Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Answer(ctx, fresh, run.ID, view.Question.Path, map[string]string{"ok": "yes"})
+	if !errors.As(err, &api) || api.Code != dive.CodeInvalidInput || len(api.Problems) == 0 {
+		t.Fatalf("an answer that doesn't match the schema: %v", err)
+	}
+	_, err = client.Answer(ctx, fresh, run.ID, "step:other", map[string]bool{"ok": true})
+	if !errors.Is(err, dive.ErrNotAsking) {
+		t.Fatalf("an answer at another path: %v", err)
+	}
+	answered, err := client.Answer(ctx, fresh, run.ID, view.Question.Path, map[string]bool{"ok": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answered.Status == dive.StatusSuspended || answered.Question != nil {
+		t.Fatalf("answered %+v", answered)
+	}
+	_, err = client.Answer(ctx, fresh, run.ID, view.Question.Path, map[string]bool{"ok": true})
+	if !errors.Is(err, dive.ErrNotAsking) {
+		t.Fatalf("a second answer: %v", err)
+	}
+	done, err := client.Wait(ctx, read, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := dive.Result[struct {
+		Greeting string `json:"greeting"`
+		OK       bool   `json:"ok"`
+	}](done)
+	if err != nil || result.Greeting != "hello ada" || !result.OK {
+		t.Fatalf("result %+v %v (status %s, error %q)", result, err, done.Status, done.Error)
+	}
+	var kinds []string
+	for entry, err := range client.Entries(ctx, read, run.ID) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		kinds = append(kinds, entry.Kind)
+	}
+	joined := strings.Join(kinds, " ")
+	if !strings.Contains(joined, dive.KindAsk+" "+dive.KindAnswer+" "+dive.KindRunResumed) {
+		t.Fatalf("kinds %v", kinds)
+	}
+}

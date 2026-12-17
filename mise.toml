@@ -3,6 +3,7 @@ go = "1.26"
 
 [env]
 DIVE_VERSION = "v0.20.0"
+DIVE_OPENAPI_REF = "9b3d5495e5d12611fcec8e7799ecdff803a6c9c2"
 STATICCHECK_VERSION = "v0.8.2"
 
 [tasks.build]
@@ -47,9 +48,9 @@ run = [
 ]
 
 [tasks."openapi:drift"]
-description = "Diff the wire types' copy of openapi.json against the pinned dive release"
-run = 'curl -fsSL "https://raw.githubusercontent.com/loon-rocks/dive/${DIVE_VERSION}/docs/openapi.json" | diff -u internal/wire/testdata/openapi.json -'
+description = "Diff the wire types' copy of openapi.json against dive at DIVE_OPENAPI_REF"
+run = 'curl -fsSL "https://raw.githubusercontent.com/loon-rocks/dive/${DIVE_OPENAPI_REF}/docs/openapi.json" | diff -u internal/wire/testdata/openapi.json -'
 
 [tasks.e2e]
-description = "Run the client against a local dive serve --dev-key"
+description = "Run the client against a local dive serve --dev-key; set DIVE_BIN to a dive built from main to include the answer test"
 run = "./scripts/e2e.sh"

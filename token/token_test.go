@@ -494,3 +494,41 @@ func TestDevSignerKeepsTheDevIssuer(t *testing.T) {
 		t.Fatalf("claims %+v err %v", claims, err)
 	}
 }
+
+func TestSignerAnswerUsesTheRunIDAsJTI(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	signer, err := token.NewSigner(priv, token.Issuer("https://app.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, runID, err := signer.Start(token.StartClaims{Plan: "approve", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := signer.Answer(token.AnswerClaims{RunID: runID, Plan: "approve", Tenant: "acme", User: "ada@example.com", TTL: 2 * time.Hour, Extra: map[string]any{"role": "admin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := token.NewVerifier(pub, token.Issuer("https://app.example.com")).Verify(string(answer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.ID != runID || claims.Plan != "approve" || claims.Tenant != "acme" || claims.Subject != "ada@example.com" || claims.Extra["role"] != "admin" {
+		t.Fatalf("claims %+v", claims)
+	}
+	if got := claims.ExpiresAt.Sub(claims.IssuedAt); got != 2*time.Hour {
+		t.Fatalf("ttl %v", got)
+	}
+	for name, c := range map[string]token.AnswerClaims{
+		"no run":       {Plan: "approve", Tenant: "acme", User: "ada"},
+		"no plan":      {RunID: runID, Tenant: "acme", User: "ada"},
+		"no tenant":    {RunID: runID, Plan: "approve", User: "ada"},
+		"no user":      {RunID: runID, Plan: "approve", Tenant: "acme"},
+		"reserved":     {RunID: runID, Plan: "approve", Tenant: "acme", User: "ada", Extra: map[string]any{"jti": "x"}},
+		"blank run id": {RunID: " ", Plan: "approve", Tenant: "acme", User: "ada"},
+	} {
+		if _, err := signer.Answer(c); err == nil {
+			t.Errorf("%s: Answer must fail", name)
+		}
+	}
+}

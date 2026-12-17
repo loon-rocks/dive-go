@@ -27,9 +27,39 @@ const (
 	maxReconnectDelay     = 10 * time.Second
 )
 
-// KindRunEnded is the [Entry.Kind] of the last entry of every run.
-// [Client.Entries] stops after yielding it.
-const KindRunEnded = "run_ended"
+// The kinds of entry this package names. Other kinds, such as
+// "run_started", "step_started" and "step_finished", are left as strings;
+// dive serve may add more.
+const (
+	// KindRunEnded is the [Entry.Kind] of the last entry of every run.
+	// [Client.Entries] stops after yielding it.
+	KindRunEnded = "run_ended"
+
+	// KindAsk is written when an ask step suspends a run, at that step's
+	// path. Its question field holds the rendered prompt, the answer's
+	// schema and default. The run's status becomes [StatusSuspended] right
+	// after, and the entry stream stays open, with heartbeats, until the
+	// run is answered or cancelled.
+	KindAsk = "ask"
+
+	// KindAnswer is written when the run's user answers the ask at the same
+	// path; its author is that user and its answer field the answer.
+	KindAnswer = "answer"
+
+	// KindCheckpoint records a top-level plan step's result, so that a
+	// resumed run starts after it. Its fields are step, result and
+	// branch_steps.
+	KindCheckpoint = "checkpoint"
+
+	// KindRunRequeued is written when a run goes back to the queue
+	// ([StatusQueued]) because its process shut down or lost its lease. Its
+	// fields are reason, and lost when the lease ran out.
+	KindRunRequeued = "run_requeued"
+
+	// KindRunResumed is written when a dive serve process takes a queued
+	// run and continues it. Its generation field is the new lease's number.
+	KindRunResumed = "run_resumed"
+)
 
 // Entry is one entry of a run's log, as [Client.Entries] yields it.
 // The fields common to every entry are decoded; the rest depend on Kind
@@ -126,7 +156,9 @@ var errStreamClosed = errors.New("the entry stream closed before run_ended")
 // Entries returns an iterator over the entries of a run, in seq order.
 // It follows the run's server-sent event stream until the run_ended
 // entry, which it yields last, so a running run is followed live and a
-// finished run is replayed. tok needs the runs:read scope. Entries
+// finished run is replayed. A suspended run has no run_ended yet: after
+// its [KindAsk] entry the iteration waits until the run is answered or
+// cancelled, so a caller that wants to stop there breaks out of the loop. tok needs the runs:read scope. Entries
 // connects when iteration starts, not when it is called, and breaking
 // out of the loop closes the connection.
 //

@@ -29,11 +29,12 @@ type ErrorDetail struct {
 
 // PlanBody describes one plan.
 type PlanBody struct {
-	Identifier   string          `json:"identifier"`
-	Name         string          `json:"name"`
-	Description  string          `json:"description"`
-	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
-	ResultSchema json.RawMessage `json:"result_schema,omitempty"`
+	Identifier     string          `json:"identifier"`
+	Name           string          `json:"name"`
+	Description    string          `json:"description"`
+	InputSchema    json.RawMessage `json:"input_schema,omitempty"`
+	ResultSchema   json.RawMessage `json:"result_schema,omitempty"`
+	CatalogVersion *int64          `json:"catalog_version,omitempty"`
 }
 
 // PlanList is the body of GET /v1/plans.
@@ -57,6 +58,21 @@ type RunBody struct {
 	Usage           json.RawMessage `json:"usage,omitempty"`
 	StartedAt       string          `json:"started_at"`
 	EndedAt         *string         `json:"ended_at,omitempty"`
+	Question        *QuestionBody   `json:"question,omitempty"`
+}
+
+// QuestionBody is the question a suspended run waits on.
+type QuestionBody struct {
+	Path    string          `json:"path"`
+	Prompt  string          `json:"prompt"`
+	Schema  json.RawMessage `json:"schema"`
+	Default json.RawMessage `json:"default,omitempty"`
+}
+
+// AnswerBody is the request body of POST /v1/runs/{run}/answers.
+type AnswerBody struct {
+	Path   *string `json:"path,omitempty"`
+	Answer any     `json:"answer,omitempty"`
 }
 
 // StartBody is the request body of POST /v1/plans/{plan}/runs.

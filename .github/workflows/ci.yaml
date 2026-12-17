@@ -58,7 +58,7 @@ jobs:
           curl -sf http://127.0.0.1:8081/healthz
           docker cp dive:/tmp/home/.local/share/dive/serve/dev-key.pem "$RUNNER_TEMP/dev-key.pem"
       - name: Client against dive serve
-        run: DIVE_E2E_URL=http://127.0.0.1:8081 DIVE_DEV_KEY="$RUNNER_TEMP/dev-key.pem" go test -race -count=1 -run TestAgainstDiveServe -v .
+        run: DIVE_E2E_URL=http://127.0.0.1:8081 DIVE_DEV_KEY="$RUNNER_TEMP/dev-key.pem" go test -race -count=1 -run AgainstDiveServe -v .
       - name: dive serve log
         if: always()
         run: docker logs dive || true

@@ -26,6 +26,21 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  chat-example:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/chat
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: examples/chat/go.sum
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -race ./...
+
   lint:
     runs-on: ubuntu-latest
     steps:

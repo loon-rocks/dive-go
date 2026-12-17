@@ -65,12 +65,22 @@ type Claims struct {
 	// empty in a start token. See [Claims.HasScope].
 	Scope string
 
-	// Plan is the plan claim, the identifier of the plan a start token
-	// may start. It is empty in a read token.
+	// Plan is the plan claim, the identifier of the plan a start or answer
+	// token's run executes. It is empty in read and turn tokens.
 	Plan string
 
-	// ID is the jti claim. In a start token it is the run's id.
+	// Session is the session claim of a turn token: the conversation the
+	// chat turn runs in. It is empty in other tokens.
+	Session string
+
+	// ID is the jti claim. In a start or turn token it is the run's id; an
+	// answer token has a jti of its own.
 	ID string
+
+	// RunID is the id of the run the token belongs to: the run claim of an
+	// answer token from [Signer.Answer], and otherwise the jti. It is empty
+	// in a read token.
+	RunID string
 
 	// IssuedAt is the iat claim, or the zero time when it is absent.
 	IssuedAt time.Time
@@ -127,5 +137,5 @@ func newConfig(opts []Option) config {
 
 var reserved = map[string]bool{
 	"iss": true, "aud": true, "sub": true, "tenant": true, "scope": true, "plan": true,
-	"jti": true, "iat": true, "exp": true, "nbf": true, "dive_dev": true,
+	"session": true, "run": true, "jti": true, "iat": true, "exp": true, "nbf": true, "dive_dev": true,
 }

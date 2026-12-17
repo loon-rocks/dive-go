@@ -1,0 +1,6 @@
+version: 2
+name: support
+description: Answers questions about orders.
+model: chat
+system_prompt: You answer questions about orders.
+tools: []

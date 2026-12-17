@@ -197,6 +197,49 @@ func TestHandlerCallsTheToolWithTheRunsIdentity(t *testing.T) {
 	}
 }
 
+func TestHandlerTakesAnAnswerTokenForItsRun(t *testing.T) {
+	records := token.NewMemoryRecords()
+	f := newFixture(t, func(o *tools.HandlerOptions) {
+		o.Verifier = o.Verifier.(*token.Verifier).WithRecords(records)
+	})
+	_, runID := f.start(t)
+	if err := records.Open(context.Background(), token.RunRecord{RunID: runID, Tenant: "acme", User: "ada@example.com", Plan: "file_issue"}); err != nil {
+		t.Fatal(err)
+	}
+	answer, err := f.signer.Answer(token.AnswerClaims{RunID: runID, Plan: "file_issue", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.post(t, "create_issue", `{"title":"Login fails"}`, runHeaders(answer, runID))
+	if r.status != http.StatusOK {
+		t.Fatalf("status %d: %s", r.status, r.raw)
+	}
+	call := <-f.seen
+	if call.RunID != runID || call.Plan != "file_issue" || call.Record == nil || call.Record.RunID != runID {
+		t.Fatalf("call %+v", call)
+	}
+	r = f.post(t, "create_issue", `{"title":"Login fails"}`, runHeaders(answer, "another-run"))
+	if r.status != http.StatusUnauthorized || !strings.Contains(errorMessage(t, r), "another run") {
+		t.Fatalf("another run: %d %s", r.status, r.raw)
+	}
+}
+
+func TestHandlerTakesATurnToken(t *testing.T) {
+	f := newFixture(t, nil)
+	turn, runID, err := f.signer.Turn(token.TurnClaims{Session: "a91e04c2b7d1", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.post(t, "create_issue", `{"title":"Login fails"}`, runHeaders(turn, runID))
+	if r.status != http.StatusOK {
+		t.Fatalf("status %d: %s", r.status, r.raw)
+	}
+	call := <-f.seen
+	if call.RunID != runID || call.Session != "a91e04c2b7d1" || call.Plan != "" {
+		t.Fatalf("call %+v", call)
+	}
+}
+
 func TestHandlerRefusesMissingAndBadTokens(t *testing.T) {
 	f := newFixture(t, nil)
 	tok, runID := f.start(t)

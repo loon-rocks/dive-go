@@ -8,13 +8,17 @@
 //
 // # Minting tokens
 //
-// A [Signer] mints three kinds of token. A start token, from
+// A [Signer] mints four kinds of token. A start token, from
 // [Signer.Start], starts one run of one plan; its jti is the run's id. A
 // read token, from [Signer.Reader], carries scopes such as runs:read for
-// listing plans and reading, following and cancelling runs. An answer
-// token, from [Signer.Answer], answers the question a suspended run waits
-// on: it is a fresh start token for the same user whose jti is that run's
-// id, and the run's tools receive it from then on:
+// listing plans and reading, following and cancelling runs, or
+// [ChatScopes] for an OpenAI client. An answer token, from
+// [Signer.Answer], answers the question a suspended run waits on: it is a
+// start token for the same user and plan with a new jti of its own and
+// the run's id in its run claim, and the run's tools receive it from then
+// on. A turn token, from [Signer.Turn], runs one chat turn in a
+// conversation; its jti is the turn's run id and the id of the OpenAI
+// Response:
 //
 //	key, err := token.ParsePrivateKeyPEM(pemBytes)
 //	if err != nil {
@@ -43,7 +47,7 @@
 // # Run records
 //
 // An app can keep a [RunRecord] of each run it starts, keyed by the start
-// token's jti: who triggered the run and why. It opens the record in its
+// or turn token's jti: who triggered the run and why. It opens the record in its
 // [RunRecords] when it mints the token and closes it when the run ends. A
 // Verifier given the records with [Verifier.WithRecords] then refuses a
 // token whose run has no open record, and returns the record in

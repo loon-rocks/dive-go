@@ -11,12 +11,42 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// The scopes dive serve checks on a read token, for [ReadClaims.Scopes].
+const (
+	// ScopePlansRead lists and describes plans: GET /v1/plans and
+	// GET /v1/plans/{plan}.
+	ScopePlansRead = "plans:read"
+	// ScopeRunsRead reads and follows runs: GET /v1/runs/{run} and its
+	// entries.
+	ScopeRunsRead = "runs:read"
+	// ScopeRunsCancel cancels runs: POST /v1/runs/{run}/cancel.
+	ScopeRunsCancel = "runs:cancel"
+	// ScopeModelsRead lists the agents a tenant can chat with, as OpenAI
+	// models: GET /v1/models.
+	ScopeModelsRead = "models:read"
+	// ScopeConversationsWrite starts chat conversations:
+	// POST /v1/conversations. Each turn in one needs a token from
+	// [Signer.Turn].
+	ScopeConversationsWrite = "conversations:write"
+	// ScopeCatalogRead reads the tenant's catalog: GET /v1/catalog….
+	ScopeCatalogRead = "catalog:read"
+	// ScopeCatalogWrite changes the tenant's catalog: PUT and
+	// DELETE /v1/catalog….
+	ScopeCatalogWrite = "catalog:write"
+)
+
 // DefaultReadScopes are the scopes of a read token when
 // [ReadClaims.Scopes] is empty: every scope a [dive.Client] method other
-// than Start needs.
+// than Start and Answer needs.
 //
 // [dive.Client]: https://pkg.go.dev/github.com/loon-rocks/dive-go#Client
-var DefaultReadScopes = []string{"plans:read", "runs:read", "runs:cancel"}
+var DefaultReadScopes = []string{ScopePlansRead, ScopeRunsRead, ScopeRunsCancel}
+
+// ChatScopes are the scopes an app's OpenAI client needs besides turn
+// tokens: listing the agents as models, starting conversations, and
+// reading and cancelling the turns' runs. Pass them as
+// [ReadClaims.Scopes].
+var ChatScopes = []string{ScopeModelsRead, ScopeConversationsWrite, ScopeRunsRead, ScopeRunsCancel}
 
 // Signer mints run tokens for dive serve with an app's private key.
 // dive serve must trust the matching public key and the Signer's issuer.
@@ -61,8 +91,8 @@ type ReadClaims struct {
 	// User is the sub claim. It is required.
 	User string
 
-	// Scopes are the scopes the token grants, such as "runs:read". Empty
-	// means [DefaultReadScopes].
+	// Scopes are the scopes the token grants, such as [ScopeRunsRead] or
+	// [ChatScopes]. Empty means [DefaultReadScopes].
 	Scopes []string
 
 	// TTL is how long the token is valid. Zero means [DefaultTTL].
@@ -75,8 +105,9 @@ type ReadClaims struct {
 
 // AnswerClaims are the claims of an answer token, for [Signer.Answer].
 type AnswerClaims struct {
-	// RunID is the id of the suspended run, which becomes the token's jti.
-	// It is required.
+	// RunID is the id of the suspended run. The token carries it in its run
+	// claim, so the app's tools still see the run's id once the run sends
+	// them this token. It is required.
 	RunID string
 
 	// Plan is the identifier of the plan the run executes, as
@@ -96,6 +127,27 @@ type AnswerClaims struct {
 	// TTL is how long the token is valid. Make it longer than the rest of
 	// the run takes, since the run's tool calls carry this token from the
 	// answer on. Zero means [DefaultTTL].
+	TTL time.Duration
+
+	// Extra adds claims to the token, as [StartClaims.Extra] does.
+	Extra map[string]any
+}
+
+// TurnClaims are the claims of a turn token, for [Signer.Turn].
+type TurnClaims struct {
+	// Session is the id of the conversation the turn runs in, as
+	// POST /v1/conversations returned it. It is required.
+	Session string
+
+	// Tenant is the conversation's tenant. It is required.
+	Tenant string
+
+	// User is the user the turn acts for, the sub claim. It is required.
+	User string
+
+	// TTL is how long the token is valid. Make it longer than the turn
+	// takes, since the turn's tool calls carry the same token. Zero means
+	// [DefaultTTL].
 	TTL time.Duration
 
 	// Extra adds claims to the token, as [StartClaims.Extra] does.
@@ -155,11 +207,14 @@ func (s *Signer) Start(c StartClaims) (Token, string, error) {
 
 // Answer mints a token that answers the question a suspended run waits
 // on, for [dive.Client.Answer]. It carries the same claims as a start
-// token, except that its jti is c.RunID rather than a new id: dive serve
-// accepts an answer only with a fresh token whose jti is the run's id and
-// whose sub is the run's user. The run then sends this token to its tools
-// in place of the start token. Answer fails when c.RunID, c.Plan,
-// c.Tenant or c.User is empty or c.Extra names a reserved claim.
+// token, with a new random jti, plus a run claim holding c.RunID. dive
+// serve accepts an answer only with a token whose sub is the run's user,
+// whose plan claim is the run's plan and whose jti has never started a
+// run or brought an earlier answer, so mint a new token for every
+// answer. The run then sends this token to its tools in place of the
+// start token; a [Verifier] reports the run claim as [Claims.RunID]. Answer
+// fails when c.RunID, c.Plan, c.Tenant or c.User is empty or c.Extra
+// names a reserved claim.
 //
 // [dive.Client.Answer]: https://pkg.go.dev/github.com/loon-rocks/dive-go#Client.Answer
 func (s *Signer) Answer(c AnswerClaims) (Token, error) {
@@ -173,9 +228,48 @@ func (s *Signer) Answer(c AnswerClaims) (Token, error) {
 	if err != nil {
 		return "", err
 	}
+	jti, err := newUUID()
+	if err != nil {
+		return "", err
+	}
 	claims["plan"] = c.Plan
-	claims["jti"] = c.RunID
+	claims["run"] = c.RunID
+	claims["jti"] = jti
 	return s.sign(claims)
+}
+
+// Turn mints a turn token for one chat turn in the conversation
+// c.Session, and returns it with the turn's id. The id is a new random
+// UUID, which Turn also writes as the token's jti; dive serve uses it as
+// the id of the turn's run and of the OpenAI Response that
+// POST /v1/responses returns, so [dive.Client.Wait] and
+// [dive.Client.Entries] follow the turn by it. Send the token as the API
+// key of that one request, and mint a new one for every turn: a jti that
+// already started a run gets 409 idempotency_violation naming that run.
+// Turn fails when c.Session, c.Tenant or c.User is empty or c.Extra names
+// a reserved claim.
+//
+// [dive.Client.Wait]: https://pkg.go.dev/github.com/loon-rocks/dive-go#Client.Wait
+// [dive.Client.Entries]: https://pkg.go.dev/github.com/loon-rocks/dive-go#Client.Entries
+func (s *Signer) Turn(c TurnClaims) (Token, string, error) {
+	if strings.TrimSpace(c.Session) == "" {
+		return "", "", errors.New("token: a turn token needs a Session")
+	}
+	claims, err := s.base(c.Tenant, c.User, c.TTL, c.Extra)
+	if err != nil {
+		return "", "", err
+	}
+	runID, err := newUUID()
+	if err != nil {
+		return "", "", err
+	}
+	claims["session"] = c.Session
+	claims["jti"] = runID
+	tok, err := s.sign(claims)
+	if err != nil {
+		return "", "", err
+	}
+	return tok, runID, nil
 }
 
 // Reader mints a read token, which lists plans and reads, follows and

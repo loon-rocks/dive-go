@@ -53,15 +53,23 @@ func entryEvent(seq int, kind, path string) string {
 	return fmt.Sprintf("event: entry\nid: %d\ndata: {\"seq\":%d,\"run_id\":%q,\"at\":1,\"author\":\"run\",\"kind\":%q%s}\n\n", seq, seq, askRun, kind, p)
 }
 
+const suspendedEvent = "event: suspended\ndata: {\"path\":\"step:approve\",\"prompt\":\"File ENG-142 as urgent?\",\"schema\":{\"type\":\"object\"},\"default\":{\"ok\":false}}\n\n"
+
 func newLifecycle(t *testing.T, statuses []string, kinds ...string) (*lifecycle, *dive.Client) {
 	t.Helper()
 	l := &lifecycle{statuses: statuses, closed: make(chan struct{}, 8)}
-	for i, kind := range kinds {
+	seq := 0
+	for _, kind := range kinds {
+		if kind == "suspended" {
+			l.entries = append(l.entries, suspendedEvent)
+			continue
+		}
 		path := ""
 		if kind == "ask" || kind == "answer" {
 			path = "step:approve"
 		}
-		l.entries = append(l.entries, entryEvent(i+1, kind, path))
+		seq++
+		l.entries = append(l.entries, entryEvent(seq, kind, path))
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/runs/{run}", func(w http.ResponseWriter, r *http.Request) {
@@ -117,6 +125,8 @@ func newLifecycle(t *testing.T, statuses []string, kinds ...string) (*lifecycle,
 			writeAPIError(w, 409, "not_asking", "run is waiting for an answer at step:approve, not this one", nil)
 		case strings.HasPrefix(r.Header.Get("Authorization"), "Bearer other"):
 			writeAPIError(w, 403, "forbidden", "only the user who started a run can answer it", nil)
+		case strings.HasPrefix(r.Header.Get("Authorization"), "Bearer used"):
+			writeAPIError(w, 409, "idempotency_violation", "the token's jti already brought an answer to this run", nil)
 		default:
 			answer, _ := body["answer"].(map[string]any)
 			if _, ok := answer["ok"].(bool); !ok {
@@ -190,6 +200,18 @@ func TestAnswerErrors(t *testing.T) {
 		t.Fatal("not_asking isn't an idempotency violation")
 	}
 
+	if errors.Is(err, dive.ErrAnswerTokenUsed) {
+		t.Fatal("not_asking isn't a used answer token")
+	}
+
+	_, err = c.Answer(ctx, "used.answer.token", askRun, "step:approve", map[string]bool{"ok": true})
+	if !errors.Is(err, dive.ErrAnswerTokenUsed) || !errors.As(err, &api) || api.Code != dive.CodeIdempotencyViolation || api.Status != 409 {
+		t.Fatalf("used token: %v", err)
+	}
+	if errors.Is(err, dive.ErrNotAsking) || errors.Is(err, dive.ErrIdempotencyViolation) {
+		t.Fatalf("a used answer token is neither not_asking nor a start's violation: %v", err)
+	}
+
 	_, err = c.Answer(ctx, "fresh", askRun, "step:approve", map[string]string{"ok": "yes"})
 	if !errors.As(err, &api) || api.Code != dive.CodeInvalidInput || len(api.Problems) != 1 || errors.Is(err, dive.ErrNotAsking) {
 		t.Fatalf("bad answer: %v", err)
@@ -223,7 +245,7 @@ func TestWaitReturnsASuspendedRunAtOnce(t *testing.T) {
 }
 
 func TestWaitStopsWhenAnAskSuspendsTheRun(t *testing.T) {
-	l, c := newLifecycle(t, []string{"running", "running", "running", "suspended"}, "run_started", "step_started", "checkpoint", "ask")
+	l, c := newLifecycle(t, []string{"running", "suspended"}, "run_started", "step_started", "checkpoint", "ask", "suspended")
 	l.hold = true
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -239,8 +261,90 @@ func TestWaitStopsWhenAnAskSuspendsTheRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Wait left the entry stream open")
 	}
-	if l.reads != 4 {
-		t.Fatalf("reads %d, want the first read and three polls", l.reads)
+	if l.reads != 2 {
+		t.Fatalf("reads %d, want the first read and one after the suspended event", l.reads)
+	}
+}
+
+func TestWaitPassesTheQuestionToWithSuspended(t *testing.T) {
+	l, c := newLifecycle(t, []string{"running", "suspended"}, "run_started", "ask", "suspended")
+	l.hold = true
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var got []dive.Question
+	view, err := c.Wait(ctx, fakeToken, askRun, dive.WithSuspended(func(q dive.Question) { got = append(got, q) }))
+	if err != nil || view.Status != dive.StatusSuspended {
+		t.Fatalf("view %+v %v", view, err)
+	}
+	if len(got) != 1 || got[0].Path != "step:approve" {
+		t.Fatalf("questions %+v", got)
+	}
+}
+
+func TestEntriesSendsTheQuestionAndCarriesOnAfterTheAnswer(t *testing.T) {
+	l, c := newLifecycle(t, []string{"completed"}, "run_started", "ask", "suspended", "answer", "run_resumed", "run_ended")
+	ctx := context.Background()
+	var kinds []string
+	var questions []dive.Question
+	answered := 0
+	onSuspended := dive.WithSuspended(func(q dive.Question) {
+		questions = append(questions, q)
+		if _, err := c.Answer(ctx, "fresh", askRun, q.Path, map[string]bool{"ok": true}); err != nil {
+			t.Error(err)
+			return
+		}
+		answered++
+	})
+	for entry, err := range c.Entries(ctx, fakeToken, askRun, onSuspended) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry.Seq == 0 {
+			t.Fatalf("a suspended event came through as entry %+v", entry)
+		}
+		kinds = append(kinds, entry.Kind)
+	}
+	want := []string{"run_started", dive.KindAsk, dive.KindAnswer, dive.KindRunResumed, dive.KindRunEnded}
+	if strings.Join(kinds, " ") != strings.Join(want, " ") {
+		t.Fatalf("kinds %v", kinds)
+	}
+	if len(questions) != 1 || answered != 1 || len(l.answers) != 1 {
+		t.Fatalf("questions %+v answered %d answers %v", questions, answered, l.answers)
+	}
+	q := questions[0]
+	if q.Path != "step:approve" || q.Prompt != "File ENG-142 as urgent?" || string(q.Schema) != `{"type":"object"}` || string(q.Default) != `{"ok":false}` {
+		t.Fatalf("question %+v", q)
+	}
+}
+
+func TestEntriesDropsSuspendedEventsWithoutWithSuspended(t *testing.T) {
+	_, c := newLifecycle(t, []string{"completed"}, "run_started", "ask", "suspended", "answer", "run_ended")
+	var kinds []string
+	for entry, err := range c.Entries(context.Background(), fakeToken, askRun) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		kinds = append(kinds, entry.Kind)
+	}
+	if strings.Join(kinds, " ") != "run_started ask answer run_ended" {
+		t.Fatalf("kinds %v", kinds)
+	}
+}
+
+func TestEntriesFailsOnAMalformedQuestion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, entryEvent(1, "ask", "step:approve"))
+		io.WriteString(w, "event: suspended\ndata: {not json\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	c := dive.NewClient(srv.URL)
+	var last error
+	for _, err := range c.Entries(context.Background(), fakeToken, askRun, dive.WithSuspended(func(dive.Question) {})) {
+		last = err
+	}
+	if last == nil || !strings.Contains(last.Error(), "question") {
+		t.Fatalf("err %v", last)
 	}
 }
 

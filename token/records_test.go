@@ -118,6 +118,18 @@ func TestVerifierWithRecords(t *testing.T) {
 		t.Fatal("a Verifier without records sets no Record")
 	}
 
+	answer, err := signer.Answer(token.AnswerClaims{RunID: runID, Plan: "file_issue", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answered, err := v.VerifyContext(ctx, string(answer))
+	if err != nil {
+		t.Fatalf("an answer token finds its run's record: %v", err)
+	}
+	if answered.Record == nil || answered.Record.RunID != runID || answered.RunID != runID || answered.ID == runID {
+		t.Fatalf("answer claims %+v record %+v", answered, answered.Record)
+	}
+
 	read, err := signer.Reader(token.ReadClaims{Tenant: "acme", User: "ada@example.com"})
 	if err != nil {
 		t.Fatal(err)
@@ -132,6 +144,10 @@ func TestVerifierWithRecords(t *testing.T) {
 	_, err = v.VerifyContext(ctx, string(start))
 	if !errors.Is(err, token.ErrInvalidToken) || !errors.Is(err, token.ErrRunClosed) {
 		t.Fatalf("closed: %v", err)
+	}
+	_, err = v.VerifyContext(ctx, string(answer))
+	if !errors.Is(err, token.ErrRunClosed) {
+		t.Fatalf("an answer token of a closed run: %v", err)
 	}
 
 	broken := plain.WithRecords(failingRecords{})

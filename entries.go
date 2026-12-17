@@ -38,8 +38,9 @@ const (
 	// KindAsk is written when an ask step suspends a run, at that step's
 	// path. Its question field holds the rendered prompt, the answer's
 	// schema and default. The run's status becomes [StatusSuspended] right
-	// after, and the entry stream stays open, with heartbeats, until the
-	// run is answered or cancelled.
+	// after, the stream sends the question to a [WithSuspended] function,
+	// and it stays open, with heartbeats, until the run is answered or
+	// cancelled.
 	KindAsk = "ask"
 
 	// KindAnswer is written when the run's user answers the ask at the same
@@ -113,6 +114,7 @@ type entriesConfig struct {
 	after         uint64
 	hasAfter      bool
 	deltas        func(Delta)
+	suspended     func(Question)
 	maxReconnects int
 	delay         time.Duration
 }
@@ -132,6 +134,23 @@ func After(seq uint64) EntriesOption {
 // should return quickly. When it is omitted, deltas are dropped.
 func WithDeltas(fn func(Delta)) EntriesOption {
 	return func(c *entriesConfig) { c.deltas = fn }
+}
+
+// WithSuspended calls fn with the question a run waits on each time the
+// stream says the run is suspended: right after the [KindAsk] entry that
+// suspends it, and, when the stream opens or reconnects while the run is
+// suspended, once the entries it replays are through. fn can answer at
+// once with [Client.Answer], and the iteration carries on with the
+// [KindAnswer] entry and the rest of the run, so a caller never has to
+// poll [Client.Run] for the status. A reconnect can send the same
+// question again; an answer that has already been given then fails with
+// [ErrNotAsking].
+//
+// fn runs on the goroutine that ranges over the iterator, between
+// entries. When it is omitted, the stream's suspended events are dropped.
+// They have no seq and dive serve doesn't store them.
+func WithSuspended(fn func(Question)) EntriesOption {
+	return func(c *entriesConfig) { c.suspended = fn }
 }
 
 // MaxReconnects sets how many times in a row [Client.Entries] reconnects
@@ -158,7 +177,9 @@ var errStreamClosed = errors.New("the entry stream closed before run_ended")
 // entry, which it yields last, so a running run is followed live and a
 // finished run is replayed. A suspended run has no run_ended yet: after
 // its [KindAsk] entry the iteration waits until the run is answered or
-// cancelled, so a caller that wants to stop there breaks out of the loop. tok needs the runs:read scope. Entries
+// cancelled. Pass [WithSuspended] to learn the question as soon as the
+// run is suspended, or break out of the loop after the KindAsk entry to
+// stop there. tok needs the runs:read scope. Entries
 // connects when iteration starts, not when it is called, and breaking
 // out of the loop closes the connection.
 //
@@ -312,6 +333,15 @@ func (s *stream) dispatch(event, data string, yield func(Entry, error) bool) (do
 			if json.Unmarshal([]byte(data), &d) == nil {
 				s.cfg.deltas(Delta{Text: d.Text})
 			}
+		}
+		return false, true
+	case "suspended":
+		if s.cfg.suspended != nil {
+			var q wire.QuestionBody
+			if err := json.Unmarshal([]byte(data), &q); err != nil {
+				return true, yield(Entry{}, fmt.Errorf("dive: decoding the question of run %s: %w", s.runID, err))
+			}
+			s.cfg.suspended(questionFrom(q))
 		}
 		return false, true
 	case "entry", "":

@@ -241,7 +241,8 @@ type RunView struct {
 }
 
 // Question is the question of an ask step that suspended a run, as
-// [RunView.Question] reports it. Answer it with [Client.Answer].
+// [RunView.Question] reports it and [WithSuspended] receives it. Answer
+// it with [Client.Answer].
 type Question struct {
 	// Path is where in the run the ask step is, such as "step:approve".
 	// [Client.Answer] sends it back to name the question it answers.
@@ -456,32 +457,34 @@ func (c *Client) runView(ctx context.Context, method, path string, tok token.Tok
 // answer with [encoding/json]; it must match [Question.Schema]. A nil
 // answer is an error, since dive serve needs one.
 //
-// tok is a fresh token for the run, from [token.Signer.Answer]: its sub
-// must be the user who started the run, its tenant the run's tenant and
-// its jti the run's id. From then on the run's tools receive it as the
-// run's token, so give it a TTL that covers the rest of the run.
+// tok is a new token from [token.Signer.Answer] for every answer: its sub
+// must be the user who started the run, its tenant the run's tenant, its
+// plan claim the run's plan, and its jti one that has never started a run
+// or brought an answer to this run. From then on the run's tools receive
+// it as the run's token, so give it a TTL that covers the rest of the
+// run.
 //
 // The errors are [*APIError] values. One matching [ErrNotAsking] means
 // the run isn't suspended or waits on a question at another path, as when
-// someone else answered first. [CodeInvalidInput] means the answer
-// doesn't match the schema, with Problems saying why, and
-// [CodeForbidden] that tok isn't the run owner's or its jti isn't the
-// run's id.
+// someone else answered first. One matching [ErrAnswerTokenUsed] means
+// tok's jti already started a run or brought an earlier answer: mint a
+// new token and answer again. [CodeInvalidInput] means the answer doesn't
+// match the schema, with Problems saying why, and [CodeForbidden] that
+// tok isn't the run owner's or names another plan.
 func (c *Client) Answer(ctx context.Context, tok token.Token, runID, path string, answer any) (*RunView, error) {
 	if answer == nil {
 		return nil, errors.New("dive: Answer needs an answer")
 	}
 	var body wire.RunBody
-	if err := c.call(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/answers", tok, wire.AnswerBody{Path: &path, Answer: answer}, http.StatusAccepted, &body); err != nil {
+	if err := c.call(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/answers", tok, wire.AnswerBody{Path: path, Answer: answer}, http.StatusAccepted, &body); err != nil {
+		var api *APIError
+		if errors.As(err, &api) && api.Code == CodeIdempotencyViolation {
+			api.answer = true
+		}
 		return nil, err
 	}
 	return viewFrom(body)
 }
-
-const (
-	askPollFirst = 50 * time.Millisecond
-	askPollMax   = time.Second
-)
 
 // Wait blocks until a run ends or is suspended, and returns its state
 // then. tok needs the runs:read scope.
@@ -495,11 +498,11 @@ const (
 //
 // If the run has already ended or is suspended, Wait returns at once.
 // Otherwise it follows the run's entries with [Client.Entries], passing
-// opts, until the run_ended entry, then reads the run again. After an
-// entry of kind [KindAsk] it also reads the run until it is suspended or
-// the stream moves on. Wait returns the first error Entries yields,
-// including ctx's error when ctx is done. A [WithDeltas] function runs on
-// a goroutine of Wait's own, never after Wait returns.
+// opts, until the run_ended entry or until the stream says the run is
+// suspended, then reads the run again. Wait returns the first error
+// Entries yields, including ctx's error when ctx is done. [WithDeltas]
+// and [WithSuspended] functions run on a goroutine of Wait's own, never
+// after Wait returns.
 func (c *Client) Wait(ctx context.Context, tok token.Token, runID string, opts ...EntriesOption) (*RunView, error) {
 	view, err := c.Run(ctx, tok, runID)
 	if err != nil {
@@ -510,18 +513,33 @@ func (c *Client) Wait(ctx context.Context, tok token.Token, runID string, opts .
 	}
 	streamCtx, stop := context.WithCancel(ctx)
 	type item struct {
-		entry Entry
-		err   error
+		err       error
+		suspended bool
 	}
 	items := make(chan item)
+	send := func(it item) bool {
+		select {
+		case items <- it:
+			return true
+		case <-streamCtx.Done():
+			return false
+		}
+	}
+	notify := func(c *entriesConfig) {
+		caller := c.suspended
+		c.suspended = func(q Question) {
+			if caller != nil {
+				caller(q)
+			}
+			send(item{suspended: true})
+		}
+	}
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
 		defer close(items)
-		for entry, err := range c.Entries(streamCtx, tok, runID, opts...) {
-			select {
-			case items <- item{entry, err}:
-			case <-streamCtx.Done():
+		for _, err := range c.Entries(streamCtx, tok, runID, append(opts[:len(opts):len(opts)], notify)...) {
+			if err != nil && !send(item{err: err}) {
 				return
 			}
 		}
@@ -530,43 +548,19 @@ func (c *Client) Wait(ctx context.Context, tok token.Token, runID string, opts .
 		stop()
 		<-finished
 	}()
-	var poll *time.Timer
-	var pollC <-chan time.Time
-	delay := askPollFirst
-	stopPoll := func() {
-		if poll != nil {
-			poll.Stop()
+	for it := range items {
+		if it.err != nil {
+			return nil, it.err
 		}
-		poll, pollC = nil, nil
-	}
-	defer stopPoll()
-	for {
-		select {
-		case it, ok := <-items:
-			if !ok {
-				return c.Run(ctx, tok, runID)
-			}
-			if it.err != nil {
-				return nil, it.err
-			}
-			stopPoll()
-			if it.entry.Kind == KindAsk {
-				delay = askPollFirst
-				poll = time.NewTimer(0)
-				pollC = poll.C
-			}
-		case <-pollC:
-			view, err := c.Run(ctx, tok, runID)
-			if err != nil {
-				return nil, err
-			}
-			if view.Status == StatusSuspended || view.Status.Done() {
-				return view, nil
-			}
-			poll.Reset(delay)
-			delay = min(delay*2, askPollMax)
+		view, err := c.Run(ctx, tok, runID)
+		if err != nil {
+			return nil, err
+		}
+		if view.Status == StatusSuspended || view.Status.Done() {
+			return view, nil
 		}
 	}
+	return c.Run(ctx, tok, runID)
 }
 
 func viewFrom(b wire.RunBody) (*RunView, error) {
@@ -596,7 +590,8 @@ func viewFrom(b wire.RunBody) (*RunView, error) {
 		v.Usage = &u
 	}
 	if b.Question != nil {
-		v.Question = &Question{Path: b.Question.Path, Prompt: b.Question.Prompt, Schema: present(b.Question.Schema), Default: present(b.Question.Default)}
+		q := questionFrom(*b.Question)
+		v.Question = &q
 	}
 	if b.StartedAt != "" {
 		t, err := time.Parse(time.RFC3339, b.StartedAt)
@@ -613,4 +608,8 @@ func viewFrom(b wire.RunBody) (*RunView, error) {
 		v.EndedAt = &t
 	}
 	return v, nil
+}
+
+func questionFrom(b wire.QuestionBody) Question {
+	return Question{Path: b.Path, Prompt: b.Prompt, Schema: present(b.Schema), Default: present(b.Default)}
 }

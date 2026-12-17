@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/loon-rocks/dive-go/token"
 )
 
 // Call describes the tool call a tool function is serving. The handler
@@ -48,6 +50,11 @@ type Call struct {
 	// Dev reports whether the token was signed by the development key
 	// that [token.Verifier.WithDev] trusts.
 	Dev bool
+
+	// Record is the app's open record of the run, when the Verifier was
+	// given one with [token.Verifier.WithRecords]: who triggered the run and
+	// why. It is nil otherwise.
+	Record *token.RunRecord
 }
 
 type callKey struct{}

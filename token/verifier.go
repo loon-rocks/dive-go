@@ -1,6 +1,7 @@
 package token
 
 import (
+	"context"
 	"crypto"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ type Verifier struct {
 	dev      []crypto.PublicKey
 	devErr   error
 	err      error
+	records  RunRecords
 	now      func() time.Time
 }
 
@@ -113,15 +115,56 @@ func (v *Verifier) WithDev(key DevPublicKey) *Verifier {
 	return c
 }
 
+// WithRecords returns a copy of v that also checks every token with a
+// jti, a start or answer token, against records: [Verifier.VerifyContext]
+// refuses the token when its run has no record or the record is closed,
+// and otherwise returns the record in [Claims.Record]. Tokens without a
+// jti, such as read tokens, aren't checked. A nil records turns the check
+// off.
+func (v *Verifier) WithRecords(records RunRecords) *Verifier {
+	c := v.clone()
+	c.records = records
+	return c
+}
+
 // Err returns the error from building v, such as an unsupported key, or
 // nil. Check it once at startup.
 func (v *Verifier) Err() error { return v.err }
 
-// Verify checks raw, a compact JWT, and returns its claims. Surrounding
-// spaces are ignored. A token that doesn't verify returns an error that
-// wraps [ErrInvalidToken]. When [Verifier.Err] isn't nil, Verify returns
-// that error for every token.
+// Verify is [Verifier.VerifyContext] with [context.Background].
 func (v *Verifier) Verify(raw string) (*Claims, error) {
+	return v.VerifyContext(context.Background(), raw)
+}
+
+// VerifyContext checks raw, a compact JWT, and returns its claims.
+// Surrounding spaces are ignored. A token that doesn't verify returns an
+// error that wraps [ErrInvalidToken]. When [Verifier.Err] isn't nil,
+// VerifyContext returns that error for every token.
+//
+// With [Verifier.WithRecords], a token with a jti also needs an open
+// record of its run, looked up with ctx: a missing record is an error
+// wrapping both [ErrInvalidToken] and [ErrNoRecord], a closed one both
+// ErrInvalidToken and [ErrRunClosed], and a failed lookup wraps
+// [ErrRecordsUnavailable].
+func (v *Verifier) VerifyContext(ctx context.Context, raw string) (*Claims, error) {
+	claims, err := v.verify(raw)
+	if err != nil || v.records == nil || claims.ID == "" {
+		return claims, err
+	}
+	rec, err := v.records.Lookup(ctx, claims.ID)
+	switch {
+	case errors.Is(err, ErrNoRecord):
+		return nil, fmt.Errorf("%w: %w: %s", ErrInvalidToken, ErrNoRecord, claims.ID)
+	case err != nil:
+		return nil, fmt.Errorf("%w: run %s: %w", ErrRecordsUnavailable, claims.ID, err)
+	case rec.Closed():
+		return nil, fmt.Errorf("%w: %w: %s", ErrInvalidToken, ErrRunClosed, claims.ID)
+	}
+	claims.Record = &rec
+	return claims, nil
+}
+
+func (v *Verifier) verify(raw string) (*Claims, error) {
 	if v.err != nil {
 		return nil, v.err
 	}

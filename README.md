@@ -15,7 +15,7 @@ Go 1.23 or later, and Dive v0.20.0 or later: `kind: http` tool files and dev ide
 | `github.com/loon-rocks/dive-go` (package `dive`) | The `dive serve` client |
 | `cmd/dive-go-plans` | Generates typed start wrappers from `.dive/plans/*.yaml` |
 
-`examples/issues` is a complete app: two tools, one plan, the generator, the drift test and a small server.
+`examples/issues` is a complete app: two tools, one plan, the generator, the drift test, run records, and a small server with a Compose file that runs it beside `dive serve`. See [its README](examples/issues/README.md).
 
 ## Define tools
 
@@ -124,6 +124,29 @@ read, err := signer.Reader(token.ReadClaims{Tenant: org.ID, User: user.Email})
 - TTL defaults to one hour. Set a start token's TTL above your longest plan.
 - `token.Token` redacts itself in `fmt`, `slog` and JSON. Use `string(tok)` only where the raw value must go.
 
+### Run records
+
+Keep a record of each run the app starts, keyed by the start token's `jti`, and make the tools refuse a token whose run has no open record:
+
+```go
+records := token.NewMemoryRecords() // or your own token.RunRecords on your database
+
+start, runID, err := signer.Start(token.StartClaims{Plan: "triage", Tenant: org.ID, User: user.Email})
+err = records.Open(ctx, token.RunRecord{RunID: runID, Tenant: org.ID, User: user.Email, Plan: "triage", Reason: "opened from the support form"})
+run, err := client.Start(ctx, start, "triage", input)
+// when client.Wait returns:
+err = records.Close(ctx, runID)
+
+mux.Handle("/dive/tools/", app.DiveTools(store).Handler(tools.HandlerOptions{
+	Verifier: verifier.WithRecords(records),
+}))
+```
+
+- `RunRecords` has three methods: `Open`, `Lookup` and `Close`, all by run id. `MemoryRecords` is the in-memory implementation, for tests and examples. The SDK ships no database implementation.
+- With `WithRecords`, a start token, or any token with a `jti`, needs an open record. A missing record is a 401 (`ErrNoRecord`), and so is a closed one (`ErrRunClosed`). Both wrap `ErrInvalidToken`. A failed lookup wraps `ErrRecordsUnavailable`, and the tool handler answers it with a 503 `unavailable` with a logged `ref`, which Dive retries. Read tokens aren't checked.
+- The tool reads the record as `tools.CallFrom(ctx).Record`, or `Claims.Record` after `Verifier.VerifyContext`.
+- `examples/issues` opens a record in `issues.Runs.Start` and closes it when `Wait` returns.
+
 ### Development
 
 `dive serve --dev-key`, desktop and the CLI sign tokens with a local Ed25519 key at `~/.local/share/dive/serve/dev-key.pem`.
@@ -181,6 +204,10 @@ result, view, err := p.WaitFileIssue(ctx, read, run.ID)
 ```
 
 Optional properties become pointers, so an unset value is left out and the plan's default applies.
+
+## Check `.dive/` in CI
+
+[`templates/dive-checks.yaml`](templates/dive-checks.yaml) is a GitHub Actions workflow for an app repository that commits a `.dive/` directory. It runs `dive config check`, `dive agent validate` when there are agents, and `dive plan validate` for each plan, inside the `ghcr.io/loon-rocks/dive` image at the version you pin. That catches a config, agent or plan the pinned Dive won't load, or a plan step naming a tool that doesn't exist. Copy it to `.github/workflows/` and keep the image tag at the Dive version you deploy.
 
 ## Development
 

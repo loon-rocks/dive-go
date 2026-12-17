@@ -37,12 +37,20 @@ const (
 var errToolTimeout = errors.New("the tool's timeout passed")
 
 // TokenVerifier verifies the run token of a tool call. [*token.Verifier]
-// implements it.
+// implements it, and [ContextVerifier] too.
 type TokenVerifier interface {
 	// Verify returns the claims of raw, the token without its "Bearer "
 	// prefix, or an error when the token isn't valid. The error message
 	// is sent in the 401 response.
 	Verify(raw string) (*token.Claims, error)
+}
+
+// ContextVerifier is a [TokenVerifier] that can use the request's
+// context, as [token.Verifier.VerifyContext] does to look up run records.
+// The handler calls VerifyContext when the Verifier implements it.
+type ContextVerifier interface {
+	TokenVerifier
+	VerifyContext(ctx context.Context, raw string) (*token.Claims, error)
 }
 
 // HandlerOptions configures the handler that [Registry.Handler] returns.
@@ -104,12 +112,15 @@ type handler struct {
 //     the body is larger than [HandlerOptions.MaxBodyBytes].
 //   - 401 unauthorized: the token is missing, doesn't verify or has no
 //     jti (a reader token from [token.Signer.Reader]), belongs to another
-//     run, or RunOpen returned false.
+//     run, has no open run record (see [token.Verifier.WithRecords]), or
+//     RunOpen returned false.
 //   - 404 unknown_tool: no tool has the name. 405 unknown_tool: the
 //     method isn't POST.
 //   - 422 refused: the tool returned an error from [Errorf].
 //   - 503 unavailable: the tool returned an error from [Unavailable],
-//     with a Retry-After header when [RetryAfter] set one.
+//     with a Retry-After header when [RetryAfter] set one, or the
+//     Verifier couldn't look up the run's record
+//     ([token.ErrRecordsUnavailable]); that body has a logged "ref".
 //   - 504 timeout: the tool's [Timeout] passed before it returned,
 //     whatever it returned.
 //   - 500 internal: the tool returned any other error, panicked, or
@@ -168,7 +179,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, codeUnauthorized, "the call has no run token; send Authorization: Bearer <run token>")
 		return
 	}
-	claims, err := h.opts.Verifier.Verify(raw)
+	var claims *token.Claims
+	var err error
+	if cv, ok := h.opts.Verifier.(ContextVerifier); ok {
+		claims, err = cv.VerifyContext(r.Context(), raw)
+	} else {
+		claims, err = h.opts.Verifier.Verify(raw)
+	}
+	if errors.Is(err, token.ErrRecordsUnavailable) {
+		ref := newRef()
+		h.opts.Logger.ErrorContext(r.Context(), "tools: the run records are unavailable", "ref", ref, "error", err)
+		writeBody(w, http.StatusServiceUnavailable, map[string]string{"code": codeUnavailable, "message": "the app can't check the run right now", "ref": ref})
+		return
+	}
 	if err != nil {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		writeError(w, http.StatusUnauthorized, codeUnauthorized, err.Error())
@@ -226,6 +249,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Traceparent:    r.Header.Get("traceparent"),
 		Claims:         extra,
 		Dev:            claims.Dev,
+		Record:         claims.Record,
 	}
 	ctx := WithCall(r.Context(), call)
 	if t.settings.timeout > 0 {

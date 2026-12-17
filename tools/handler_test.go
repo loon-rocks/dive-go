@@ -405,3 +405,55 @@ func pemPublic(t *testing.T, key ed25519.PublicKey) string {
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }
+
+type downRecords struct{ token.RunRecords }
+
+func (downRecords) Lookup(context.Context, string) (token.RunRecord, error) {
+	return token.RunRecord{}, errors.New("pq: connection refused")
+}
+
+func TestHandlerChecksRunRecords(t *testing.T) {
+	records := token.NewMemoryRecords()
+	f := newFixture(t, func(o *tools.HandlerOptions) {
+		o.Verifier = o.Verifier.(*token.Verifier).WithRecords(records)
+	})
+	tok, runID := f.start(t)
+	r := f.post(t, "create_issue", `{"title":"Login fails"}`, runHeaders(tok, runID))
+	if r.status != http.StatusUnauthorized || !strings.Contains(errorMessage(t, r), "no record") {
+		t.Fatalf("no record: %d %s", r.status, r.raw)
+	}
+	ctx := context.Background()
+	if err := records.Open(ctx, token.RunRecord{RunID: runID, Tenant: "acme", User: "ada@example.com", Plan: "file_issue", Reason: "support form"}); err != nil {
+		t.Fatal(err)
+	}
+	r = f.post(t, "create_issue", `{"title":"Login fails"}`, runHeaders(tok, runID))
+	if r.status != http.StatusOK {
+		t.Fatalf("open record: %d %s", r.status, r.raw)
+	}
+	call := <-f.seen
+	if call.Record == nil || call.Record.Reason != "support form" || call.Record.RunID != runID {
+		t.Fatalf("call record %+v", call.Record)
+	}
+	if err := records.Close(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	r = f.post(t, "create_issue", `{"title":"Login fails"}`, runHeaders(tok, runID))
+	if r.status != http.StatusUnauthorized || !strings.Contains(errorMessage(t, r), "closed") {
+		t.Fatalf("closed record: %d %s", r.status, r.raw)
+	}
+}
+
+func TestHandlerAnswersUnavailableWhenRecordsAreDown(t *testing.T) {
+	f := newFixture(t, func(o *tools.HandlerOptions) {
+		o.Verifier = o.Verifier.(*token.Verifier).WithRecords(downRecords{})
+	})
+	tok, runID := f.start(t)
+	r := f.post(t, "create_issue", `{"title":"Login fails"}`, runHeaders(tok, runID))
+	ref := errorField(t, r, "ref")
+	if r.status != http.StatusServiceUnavailable || errorCode(t, r) != "unavailable" || ref == "" || strings.Contains(r.raw, "pq:") {
+		t.Fatalf("records down: %d %s", r.status, r.raw)
+	}
+	if !strings.Contains(f.logs.String(), "pq: connection refused") || !strings.Contains(f.logs.String(), ref) {
+		t.Fatalf("logs %s", f.logs.String())
+	}
+}

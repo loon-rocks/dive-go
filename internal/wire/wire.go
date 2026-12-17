@@ -61,7 +61,8 @@ type RunBody struct {
 	Question        *QuestionBody   `json:"question,omitempty"`
 }
 
-// QuestionBody is the question a suspended run waits on.
+// QuestionBody is the question a suspended run waits on, and the data of
+// a suspended event in an entry stream.
 type QuestionBody struct {
 	Path    string          `json:"path"`
 	Prompt  string          `json:"prompt"`
@@ -71,8 +72,8 @@ type QuestionBody struct {
 
 // AnswerBody is the request body of POST /v1/runs/{run}/answers.
 type AnswerBody struct {
-	Path   *string `json:"path,omitempty"`
-	Answer any     `json:"answer,omitempty"`
+	Path   string `json:"path"`
+	Answer any    `json:"answer"`
 }
 
 // StartBody is the request body of POST /v1/plans/{plan}/runs.

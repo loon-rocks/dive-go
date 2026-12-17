@@ -16,8 +16,9 @@ type Call struct {
 	// Tool is the name of the tool being called.
 	Tool string
 
-	// RunID is the id of the run making the call: the Dive-Run-Id header,
-	// or the token's jti when the header is absent.
+	// RunID is the id of the run making the call, [token.Claims.RunID]:
+	// the token's jti, or the run claim of an answer token from
+	// [token.Signer.Answer].
 	RunID string
 
 	// Tenant is the token's tenant claim.
@@ -27,8 +28,12 @@ type Call struct {
 	User string
 
 	// Plan is the token's plan claim, the identifier of the plan the run
-	// executes.
+	// executes. It is empty in a chat turn.
 	Plan string
+
+	// Session is the token's session claim on a chat turn: the
+	// conversation the turn runs in. It is empty in a plan run.
+	Session string
 
 	// IdempotencyKey is the Idempotency-Key header. Dive sends the same key
 	// when it retries a call, so a tool with side effects can use it to do

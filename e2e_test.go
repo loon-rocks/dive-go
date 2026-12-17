@@ -2,7 +2,9 @@ package dive_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -186,13 +188,17 @@ func TestAnswerAgainstDiveServe(t *testing.T) {
 		t.Fatalf("result of a suspended run: %v", err)
 	}
 	var api *dive.APIError
-	otherRun, _, err := signer.Start(token.StartClaims{Plan: "approve", Tenant: "acme", User: "ada@example.com"})
+	_, err = client.Answer(ctx, start, run.ID, view.Question.Path, map[string]bool{"ok": true})
+	if !errors.Is(err, dive.ErrAnswerTokenUsed) {
+		t.Fatalf("an answer with the run's start token: %v", err)
+	}
+	otherPlan, err := signer.Answer(token.AnswerClaims{RunID: run.ID, Plan: "greet", Tenant: "acme", User: "ada@example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.Answer(ctx, otherRun, run.ID, view.Question.Path, map[string]bool{"ok": true})
+	_, err = client.Answer(ctx, otherPlan, run.ID, view.Question.Path, map[string]bool{"ok": true})
 	if !errors.As(err, &api) || api.Code != dive.CodeForbidden {
-		t.Fatalf("an answer with a token whose jti isn't the run's: %v", err)
+		t.Fatalf("an answer for another plan: %v", err)
 	}
 	bob, err := signer.Answer(token.AnswerClaims{RunID: run.ID, Plan: view.Plan, Tenant: "acme", User: "bob@example.com"})
 	if err != nil {
@@ -222,6 +228,14 @@ func TestAnswerAgainstDiveServe(t *testing.T) {
 		t.Fatalf("answered %+v", answered)
 	}
 	_, err = client.Answer(ctx, fresh, run.ID, view.Question.Path, map[string]bool{"ok": true})
+	if !errors.Is(err, dive.ErrAnswerTokenUsed) {
+		t.Fatalf("a replayed answer: %v", err)
+	}
+	second, err := signer.Answer(token.AnswerClaims{RunID: run.ID, Plan: view.Plan, Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Answer(ctx, second, run.ID, view.Question.Path, map[string]bool{"ok": true})
 	if !errors.Is(err, dive.ErrNotAsking) {
 		t.Fatalf("a second answer: %v", err)
 	}
@@ -246,5 +260,143 @@ func TestAnswerAgainstDiveServe(t *testing.T) {
 	joined := strings.Join(kinds, " ")
 	if !strings.Contains(joined, dive.KindAsk+" "+dive.KindAnswer+" "+dive.KindRunResumed) {
 		t.Fatalf("kinds %v", kinds)
+	}
+}
+
+func TestSuspendedEventAgainstDiveServe(t *testing.T) {
+	upstream := os.Getenv("DIVE_E2E_URL")
+	if upstream == "" {
+		t.Skip("set DIVE_E2E_URL to a dive serve --dev-key with an approve plan, and DIVE_DEV_KEY to its key")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	signer, err := token.DevSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := dive.NewClient(upstream)
+	read, err := signer.Reader(token.ReadClaims{Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Plan(ctx, read, "approve"); err != nil {
+		t.Skipf("no approve plan, so this dive serve predates answers (run mise run e2e with DIVE_BIN set to a dive built from main): %v", err)
+	}
+	start, _, err := signer.Start(token.StartClaims{Plan: "approve", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := client.Start(ctx, start, "approve", map[string]string{"name": "bea"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var questions []dive.Question
+	onSuspended := dive.WithSuspended(func(q dive.Question) {
+		questions = append(questions, q)
+		answer, err := signer.Answer(token.AnswerClaims{RunID: run.ID, Plan: "approve", Tenant: "acme", User: "ada@example.com"})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := client.Answer(ctx, answer, run.ID, q.Path, map[string]bool{"ok": true}); err != nil {
+			t.Error(err)
+		}
+	})
+	var kinds []string
+	for entry, err := range client.Entries(ctx, read, run.ID, onSuspended) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		kinds = append(kinds, entry.Kind)
+	}
+	if len(questions) != 1 || questions[0].Path != "step:approve" || questions[0].Prompt != "Greet bea?" || string(questions[0].Default) != `{"ok":false}` {
+		t.Fatalf("questions %+v", questions)
+	}
+	joined := strings.Join(kinds, " ")
+	if !strings.Contains(joined, dive.KindAsk+" "+dive.KindAnswer) || kinds[len(kinds)-1] != dive.KindRunEnded {
+		t.Fatalf("kinds %v", kinds)
+	}
+	view, err := client.Run(ctx, read, run.ID)
+	if err != nil || view.Status != dive.StatusCompleted {
+		t.Fatalf("view %+v %v", view, err)
+	}
+}
+
+func postJSON(t *testing.T, ctx context.Context, url string, tok token.Token, body any) (int, map[string]any) {
+	t.Helper()
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+string(tok))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestChatTurnAgainstDiveServe(t *testing.T) {
+	upstream := os.Getenv("DIVE_E2E_URL")
+	if upstream == "" || os.Getenv("DIVE_E2E_CHAT") == "" {
+		t.Skip("set DIVE_E2E_URL to a dive serve --dev-key with a support agent on a fake model, DIVE_DEV_KEY to its key, and DIVE_E2E_CHAT=1")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	signer, err := token.DevSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := dive.NewClient(upstream)
+	read, err := signer.Reader(token.ReadClaims{Tenant: "acme", User: "ada@example.com", Scopes: token.ChatScopes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, conv := postJSON(t, ctx, upstream+"/v1/conversations", read, map[string]any{})
+	session, _ := conv["id"].(string)
+	if status != http.StatusOK || session == "" {
+		t.Fatalf("conversation %d %v", status, conv)
+	}
+	turn, turnID, err := signer.Turn(token.TurnClaims{Session: session, Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, resp := postJSON(t, ctx, upstream+"/v1/responses", turn, map[string]any{"model": "support", "conversation": session, "input": "Where is order 7?"})
+	if status != http.StatusOK || resp["id"] != turnID || resp["status"] != "completed" {
+		t.Fatalf("response %d %v", status, resp)
+	}
+	view, err := client.Wait(ctx, read, turnID)
+	if err != nil || view.Status != dive.StatusCompleted || view.SessionID != session {
+		t.Fatalf("turn run %+v %v", view, err)
+	}
+	var kinds []string
+	for entry, err := range client.Entries(ctx, read, turnID) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		kinds = append(kinds, entry.Kind)
+	}
+	if len(kinds) < 3 || kinds[0] != "run_started" || kinds[len(kinds)-1] != dive.KindRunEnded || !strings.Contains(strings.Join(kinds, " "), "message") {
+		t.Fatalf("kinds %v", kinds)
+	}
+	status, resp = postJSON(t, ctx, upstream+"/v1/responses", turn, map[string]any{"model": "support", "conversation": session, "input": "Again?"})
+	if status != http.StatusConflict {
+		t.Fatalf("a reused turn token: %d %v", status, resp)
+	}
+	other, _, err := signer.Turn(token.TurnClaims{Session: "another-conversation", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, resp = postJSON(t, ctx, upstream+"/v1/responses", other, map[string]any{"model": "support", "conversation": session, "input": "Hi"})
+	if status != http.StatusForbidden {
+		t.Fatalf("a turn token for another conversation: %d %v", status, resp)
 	}
 }

@@ -94,7 +94,8 @@ type handler struct {
 // For each request the handler checks, in order, that the method is POST,
 // that the Authorization header holds a run token that
 // [HandlerOptions.Verifier] accepts and that has a jti, that the
-// Dive-Run-Id header, when present, matches the jti, that [HandlerOptions.RunOpen] allows
+// Dive-Run-Id header, when present, matches the token's run,
+// [token.Claims.RunID], that [HandlerOptions.RunOpen] allows
 // the run, that the tool exists, and that the body is JSON that matches
 // the tool's input schema and decodes into its input type with no unknown
 // fields. It then calls the tool function with a context that carries the
@@ -197,7 +198,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, codeUnauthorized, err.Error())
 		return
 	}
-	runID := claims.ID
+	runID := claims.RunID
 	if runID == "" {
 		writeError(w, http.StatusUnauthorized, codeUnauthorized, "the token has no jti, so it doesn't belong to a run; tools take the run's start token")
 		return
@@ -244,6 +245,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Tenant:         claims.Tenant,
 		User:           claims.Subject,
 		Plan:           claims.Plan,
+		Session:        claims.Session,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),
 		CallPath:       r.Header.Get("Dive-Call-Path"),
 		Traceparent:    r.Header.Get("traceparent"),

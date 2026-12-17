@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync/atomic"
+	"time"
 
 	dive "github.com/loon-rocks/dive-go"
 	"github.com/loon-rocks/dive-go/token"
@@ -110,7 +111,67 @@ func fakeAskingServe() *httptest.Server {
 		w.WriteHeader(http.StatusAccepted)
 		fmt.Fprintf(w, `{"id":%q,"session_id":"9c2e7a1b40d3","plan":"approve","status":"queued","first_seq":1,"cancel_requested":false,"started_at":"2026-12-17T10:00:00Z"}`, r.PathValue("run"))
 	})
+	mux.HandleFunc("GET /v1/runs/{run}/entries", func(w http.ResponseWriter, r *http.Request) {
+		run := r.PathValue("run")
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "id: 1\nevent: entry\ndata: {\"seq\":1,\"run_id\":%q,\"at\":1,\"author\":\"run\",\"kind\":\"run_started\"}\n\n", run)
+		fmt.Fprintf(w, "id: 2\nevent: entry\ndata: {\"seq\":2,\"run_id\":%q,\"path\":\"step:approve\",\"at\":2,\"author\":\"run\",\"kind\":\"ask\"}\n\n", run)
+		fmt.Fprint(w, "event: suspended\ndata: {\"path\":\"step:approve\",\"prompt\":\"Greet ada?\",\"schema\":{\"type\":\"object\"},\"default\":{\"ok\":false}}\n\n")
+		w.(http.Flusher).Flush()
+		for !answered.Load() {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		fmt.Fprintf(w, "id: 3\nevent: entry\ndata: {\"seq\":3,\"run_id\":%q,\"path\":\"step:approve\",\"at\":3,\"author\":\"ada@example.com\",\"kind\":\"answer\"}\n\n", run)
+		fmt.Fprintf(w, "id: 4\nevent: entry\ndata: {\"seq\":4,\"run_id\":%q,\"at\":4,\"author\":\"run\",\"kind\":\"run_ended\"}\n\n", run)
+	})
 	return httptest.NewServer(mux)
+}
+
+func ExampleWithSuspended() {
+	serve := fakeAskingServe()
+	defer serve.Close()
+	_, appKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		log.Fatal(err)
+	}
+	signer, err := token.NewSigner(appKey, token.Issuer("https://app.example.com"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	read, err := signer.Reader(token.ReadClaims{Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx := context.Background()
+	client := dive.NewClient(serve.URL)
+	const runID = "5b1f0d7e-3c55-4c43-9d0a-6a3f2f9b7c10"
+	answerIt := dive.WithSuspended(func(q dive.Question) {
+		fmt.Println("asked:", q.Path, q.Prompt)
+		answer, err := signer.Answer(token.AnswerClaims{RunID: runID, Plan: "approve", Tenant: "acme", User: "ada@example.com"})
+		if err != nil {
+			log.Fatal(err)
+		}
+		if _, err := client.Answer(ctx, answer, runID, q.Path, map[string]bool{"ok": true}); err != nil && !errors.Is(err, dive.ErrNotAsking) {
+			log.Fatal(err)
+		}
+	})
+	for entry, err := range client.Entries(ctx, read, runID, answerIt) {
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(entry.Seq, entry.Kind)
+	}
+	// Output:
+	// 1 run_started
+	// 2 ask
+	// asked: step:approve Greet ada?
+	// 3 answer
+	// 4 run_ended
 }
 
 func ExampleClient_Answer() {

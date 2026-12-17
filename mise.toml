@@ -3,16 +3,16 @@ go = "1.26"
 
 [env]
 DIVE_VERSION = "v0.20.0"
-DIVE_OPENAPI_REF = "9b3d5495e5d12611fcec8e7799ecdff803a6c9c2"
+DIVE_OPENAPI_REF = "469c5dc77d8fd0240216e29df83d31d4639f5807"
 STATICCHECK_VERSION = "v0.8.2"
 
 [tasks.build]
-description = "Build every package"
-run = "go build ./..."
+description = "Build every package, examples/chat included"
+run = ["go build ./...", "cd examples/chat && go build ./..."]
 
 [tasks.test]
-description = "Run every test with the race detector"
-run = "go test -race ./..."
+description = "Run every test with the race detector, examples/chat included"
+run = ["go test -race ./...", "cd examples/chat && go test -race ./..."]
 
 [tasks.fmt]
 description = "Format the code"
@@ -24,11 +24,14 @@ run = 'test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }'
 
 [tasks.vet]
 description = "Run go vet"
-run = "go vet ./..."
+run = ["go vet ./...", "cd examples/chat && go vet ./..."]
 
 [tasks.staticcheck]
 description = "Run staticcheck at the pinned version"
-run = 'go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...'
+run = [
+    'go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...',
+    'cd examples/chat && go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...',
+]
 
 [tasks.lint]
 description = "gofmt, go vet and staticcheck"
@@ -52,5 +55,5 @@ description = "Diff the wire types' copy of openapi.json against dive at DIVE_OP
 run = 'curl -fsSL "https://raw.githubusercontent.com/loon-rocks/dive/${DIVE_OPENAPI_REF}/docs/openapi.json" | diff -u internal/wire/testdata/openapi.json -'
 
 [tasks.e2e]
-description = "Run the client against a local dive serve --dev-key; set DIVE_BIN to a dive built from main to include the answer test"
+description = "Run the client against a local dive serve --dev-key; set DIVE_BIN to a dive built from main to include the answer and chat tests"
 run = "./scripts/e2e.sh"

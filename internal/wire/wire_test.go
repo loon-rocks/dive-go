@@ -15,13 +15,19 @@ type schema struct {
 }
 
 var unused = map[string]bool{
-	"CatalogList":    true,
-	"DefinitionBody": true,
-	"LiveBody":       true,
-	"RevisionBody":   true,
-	"SaveBody":       true,
-	"SavedBody":      true,
-	"VersionList":    true,
+	"CatalogList":         true,
+	"ConversationBody":    true,
+	"ConversationRequest": true,
+	"DefinitionBody":      true,
+	"ModelBody":           true,
+	"ModelList":           true,
+	"ResponseBody":        true,
+	"ResponseRequest":     true,
+	"LiveBody":            true,
+	"RevisionBody":        true,
+	"SaveBody":            true,
+	"SavedBody":           true,
+	"VersionList":         true,
 }
 
 func TestWireTypesMatchOpenAPI(t *testing.T) {

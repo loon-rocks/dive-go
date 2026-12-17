@@ -116,7 +116,8 @@ func (v *Verifier) WithDev(key DevPublicKey) *Verifier {
 }
 
 // WithRecords returns a copy of v that also checks every token with a
-// jti, a start or answer token, against records: [Verifier.VerifyContext]
+// jti, a start, answer or turn token, against records, by
+// [Claims.RunID]: [Verifier.VerifyContext]
 // refuses the token when its run has no record or the record is closed,
 // and otherwise returns the record in [Claims.Record]. Tokens without a
 // jti, such as read tokens, aren't checked. A nil records turns the check
@@ -142,23 +143,23 @@ func (v *Verifier) Verify(raw string) (*Claims, error) {
 // VerifyContext returns that error for every token.
 //
 // With [Verifier.WithRecords], a token with a jti also needs an open
-// record of its run, looked up with ctx: a missing record is an error
+// record of its run, [Claims.RunID], looked up with ctx: a missing record is an error
 // wrapping both [ErrInvalidToken] and [ErrNoRecord], a closed one both
 // ErrInvalidToken and [ErrRunClosed], and a failed lookup wraps
 // [ErrRecordsUnavailable].
 func (v *Verifier) VerifyContext(ctx context.Context, raw string) (*Claims, error) {
 	claims, err := v.verify(raw)
-	if err != nil || v.records == nil || claims.ID == "" {
+	if err != nil || v.records == nil || claims.RunID == "" {
 		return claims, err
 	}
-	rec, err := v.records.Lookup(ctx, claims.ID)
+	rec, err := v.records.Lookup(ctx, claims.RunID)
 	switch {
 	case errors.Is(err, ErrNoRecord):
-		return nil, fmt.Errorf("%w: %w: %s", ErrInvalidToken, ErrNoRecord, claims.ID)
+		return nil, fmt.Errorf("%w: %w: %s", ErrInvalidToken, ErrNoRecord, claims.RunID)
 	case err != nil:
-		return nil, fmt.Errorf("%w: run %s: %w", ErrRecordsUnavailable, claims.ID, err)
+		return nil, fmt.Errorf("%w: run %s: %w", ErrRecordsUnavailable, claims.RunID, err)
 	case rec.Closed():
-		return nil, fmt.Errorf("%w: %w: %s", ErrInvalidToken, ErrRunClosed, claims.ID)
+		return nil, fmt.Errorf("%w: %w: %s", ErrInvalidToken, ErrRunClosed, claims.RunID)
 	}
 	claims.Record = &rec
 	return claims, nil
@@ -255,7 +256,12 @@ func fromMap(m jwt.MapClaims) (*Claims, error) {
 	}
 	c.Scope, _ = m["scope"].(string)
 	c.Plan, _ = m["plan"].(string)
+	c.Session, _ = m["session"].(string)
 	c.ID, _ = m["jti"].(string)
+	c.RunID, _ = m["run"].(string)
+	if c.RunID == "" {
+		c.RunID = c.ID
+	}
 	if t, _ := m.GetIssuedAt(); t != nil {
 		c.IssuedAt = t.Time
 	}

@@ -27,13 +27,15 @@ const (
 	CodeInvalidToken Code = "invalid_token"
 	// CodeForbidden (403) means the token lacks a scope the request needs,
 	// its plan claim differs from the plan being started, or an answer's
-	// token isn't the run owner's or its jti isn't the run's id.
+	// token isn't the run owner's or its plan claim isn't the run's plan.
 	CodeForbidden Code = "forbidden"
 	// CodeNotFound (404) means the plan is unknown, or the run doesn't exist
 	// or belongs to another tenant.
 	CodeNotFound Code = "not_found"
 	// CodeIdempotencyViolation (409) means the start token's jti already
-	// started a run. See [AlreadyStartedError] and [ErrIdempotencyViolation].
+	// started a run, or an answer token's jti started a run or brought an
+	// earlier answer. See [AlreadyStartedError], [ErrIdempotencyViolation]
+	// and [ErrAnswerTokenUsed].
 	CodeIdempotencyViolation Code = "idempotency_violation"
 	// CodeNotAsking (409) means an answer went to a run that isn't
 	// suspended, or names a question other than the one the run waits on.
@@ -62,6 +64,14 @@ const (
 // tenant. When dive serve names the run, Start returns an
 // [*AlreadyStartedError] instead.
 var ErrIdempotencyViolation = errors.New("dive: the start token's jti already started a run, and dive serve didn't name it")
+
+// ErrAnswerTokenUsed matches, with [errors.Is], the error [Client.Answer]
+// returns when the answer token's jti already started a run or brought
+// an earlier answer to the run, as when the same token is sent twice.
+// Mint a new token with [token.Signer.Answer] for every answer.
+//
+// [token.Signer.Answer]: https://pkg.go.dev/github.com/loon-rocks/dive-go/token#Signer.Answer
+var ErrAnswerTokenUsed = errors.New("dive: the answer token's jti was already used; mint a new answer token")
 
 // ErrNotAsking matches, with [errors.Is], the error [Client.Answer]
 // returns when the run isn't suspended or waits on a question at another
@@ -94,6 +104,8 @@ type APIError struct {
 
 	// Problems lists why the input is invalid, on a [CodeInvalidInput] error.
 	Problems []string
+
+	answer bool
 }
 
 // Error returns the status, code and message, followed by the problems
@@ -106,14 +118,17 @@ func (e *APIError) Error() string {
 	return msg
 }
 
-// Is reports whether e is an idempotency violation with no run named, so
-// that errors.Is(err, [ErrIdempotencyViolation]) matches it, or a
-// [CodeNotAsking] error, so that errors.Is(err, [ErrNotAsking]) matches
-// it.
+// Is reports whether e is a start's idempotency violation with no run
+// named, so that errors.Is(err, [ErrIdempotencyViolation]) matches it, an
+// answer's idempotency violation, so that errors.Is(err,
+// [ErrAnswerTokenUsed]) matches it, or a [CodeNotAsking] error, so that
+// errors.Is(err, [ErrNotAsking]) matches it.
 func (e *APIError) Is(target error) bool {
 	switch target {
 	case ErrIdempotencyViolation:
-		return e.Code == CodeIdempotencyViolation && e.RunID == ""
+		return e.Code == CodeIdempotencyViolation && e.RunID == "" && !e.answer
+	case ErrAnswerTokenUsed:
+		return e.Code == CodeIdempotencyViolation && e.answer
 	case ErrNotAsking:
 		return e.Code == CodeNotAsking
 	}

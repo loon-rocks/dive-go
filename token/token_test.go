@@ -495,7 +495,7 @@ func TestDevSignerKeepsTheDevIssuer(t *testing.T) {
 	}
 }
 
-func TestSignerAnswerUsesTheRunIDAsJTI(t *testing.T) {
+func TestSignerAnswerHasAFreshJTIAndTheRunClaim(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	signer, err := token.NewSigner(priv, token.Issuer("https://app.example.com"))
 	if err != nil {
@@ -505,16 +505,35 @@ func TestSignerAnswerUsesTheRunIDAsJTI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	answer, err := signer.Answer(token.AnswerClaims{RunID: runID, Plan: "approve", Tenant: "acme", User: "ada@example.com", TTL: 2 * time.Hour, Extra: map[string]any{"role": "admin"}})
+	c := token.AnswerClaims{RunID: runID, Plan: "approve", Tenant: "acme", User: "ada@example.com", TTL: 2 * time.Hour, Extra: map[string]any{"role": "admin"}}
+	answer, err := signer.Answer(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	claims, err := token.NewVerifier(pub, token.Issuer("https://app.example.com")).Verify(string(answer))
+	again, err := signer.Answer(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claims.ID != runID || claims.Plan != "approve" || claims.Tenant != "acme" || claims.Subject != "ada@example.com" || claims.Extra["role"] != "admin" {
+	verifier := token.NewVerifier(pub, token.Issuer("https://app.example.com"))
+	claims, err := verifier.Verify(string(answer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.ID == "" || claims.ID == runID || claims.RunID != runID || claims.Plan != "approve" || claims.Tenant != "acme" || claims.Subject != "ada@example.com" || claims.Extra["role"] != "admin" {
 		t.Fatalf("claims %+v", claims)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(claims.ID) {
+		t.Fatalf("jti %q isn't a UUID", claims.ID)
+	}
+	if _, ok := claims.Extra["run"]; ok {
+		t.Fatalf("the run claim leaked into Extra: %+v", claims.Extra)
+	}
+	second, err := verifier.Verify(string(again))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID == claims.ID || second.RunID != runID {
+		t.Fatalf("two answers share jti %s", claims.ID)
 	}
 	if got := claims.ExpiresAt.Sub(claims.IssuedAt); got != 2*time.Hour {
 		t.Fatalf("ttl %v", got)
@@ -525,10 +544,79 @@ func TestSignerAnswerUsesTheRunIDAsJTI(t *testing.T) {
 		"no tenant":    {RunID: runID, Plan: "approve", User: "ada"},
 		"no user":      {RunID: runID, Plan: "approve", Tenant: "acme"},
 		"reserved":     {RunID: runID, Plan: "approve", Tenant: "acme", User: "ada", Extra: map[string]any{"jti": "x"}},
+		"reserved run": {RunID: runID, Plan: "approve", Tenant: "acme", User: "ada", Extra: map[string]any{"run": "x"}},
 		"blank run id": {RunID: " ", Plan: "approve", Tenant: "acme", User: "ada"},
 	} {
 		if _, err := signer.Answer(c); err == nil {
 			t.Errorf("%s: Answer must fail", name)
 		}
+	}
+}
+
+func TestSignerTurn(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	signer, err := token.NewSigner(priv, token.Issuer("https://app.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, runID, err := signer.Turn(token.TurnClaims{Session: "a91e04c2b7d1", Tenant: "acme", User: "ada@example.com", TTL: 5 * time.Minute, Extra: map[string]any{"role": "admin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, other, err := signer.Turn(token.TurnClaims{Session: "a91e04c2b7d1", Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runID == other {
+		t.Fatalf("two turns share jti %s", runID)
+	}
+	claims, err := token.NewVerifier(pub, token.Issuer("https://app.example.com")).Verify(string(turn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.ID != runID || claims.RunID != runID || claims.Session != "a91e04c2b7d1" || claims.Plan != "" || claims.Scope != "" || claims.Tenant != "acme" || claims.Subject != "ada@example.com" || claims.Extra["role"] != "admin" {
+		t.Fatalf("claims %+v", claims)
+	}
+	if got := claims.ExpiresAt.Sub(claims.IssuedAt); got != 5*time.Minute {
+		t.Fatalf("ttl %v", got)
+	}
+	for name, c := range map[string]token.TurnClaims{
+		"no session":       {Tenant: "acme", User: "ada"},
+		"blank session":    {Session: " ", Tenant: "acme", User: "ada"},
+		"no tenant":        {Session: "s", User: "ada"},
+		"no user":          {Session: "s", Tenant: "acme"},
+		"reserved session": {Session: "s", Tenant: "acme", User: "ada", Extra: map[string]any{"session": "x"}},
+		"reserved plan":    {Session: "s", Tenant: "acme", User: "ada", Extra: map[string]any{"plan": "x"}},
+	} {
+		if _, _, err := signer.Turn(c); err == nil {
+			t.Errorf("%s: Turn must fail", name)
+		}
+	}
+}
+
+func TestReaderTakesChatScopes(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	signer, err := token.NewSigner(priv, token.Issuer("https://app.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := signer.Reader(token.ReadClaims{Tenant: "acme", User: "ada@example.com", Scopes: token.ChatScopes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := token.NewVerifier(pub, token.Issuer("https://app.example.com")).Verify(string(read))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.Scope != "models:read conversations:write runs:read runs:cancel" || claims.RunID != "" {
+		t.Fatalf("claims %+v", claims)
+	}
+	for _, scope := range []string{token.ScopeModelsRead, token.ScopeConversationsWrite, token.ScopeRunsRead, token.ScopeRunsCancel} {
+		if !claims.HasScope(scope) {
+			t.Errorf("no %s", scope)
+		}
+	}
+	if claims.HasScope(token.ScopePlansRead) {
+		t.Error("plans:read isn't a chat scope")
 	}
 }

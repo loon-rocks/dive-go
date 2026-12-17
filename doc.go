@@ -53,8 +53,8 @@
 //
 // An ask step suspends a run until the user who started it answers. Wait
 // returns early with [StatusSuspended], and [RunView.Question] says what
-// to answer. Answer with [Client.Answer] and a fresh token from
-// [token.Signer.Answer], then wait again:
+// to answer. Answer with [Client.Answer] and a new token from
+// [token.Signer.Answer] for every answer, then wait again:
 //
 //	view, err := client.Wait(ctx, read, run.ID)
 //	for err == nil && view.Status == dive.StatusSuspended {
@@ -68,14 +68,28 @@
 //		view, err = client.Wait(ctx, read, run.ID)
 //	}
 //
+// To answer while following a run's entries, pass [WithSuspended] to
+// [Client.Entries]: the stream sends the question as soon as the run is
+// suspended, and carries on with the answer and the rest of the run.
+//
 // # Errors
 //
 // An error response from dive serve is an [*APIError] whose [Code] says
 // what went wrong. [*AlreadyStartedError] and [*AtCapacityError] wrap an
 // APIError for the two cases a caller usually handles on its own.
 // [ErrNotAsking] matches an answer to a run that no longer waits on that
-// question, and [ErrSuspended] the error [Result] returns for a suspended
-// run.
+// question, [ErrAnswerTokenUsed] an answer whose token was already used,
+// and [ErrSuspended] the error [Result] returns for a suspended run.
+//
+// # Chat
+//
+// dive serve also chats with a deployment's agents through the OpenAI
+// models, conversations and responses endpoints. Use an OpenAI client
+// library for those, with a read token holding [token.ChatScopes] as its
+// API key and a token from [token.Signer.Turn] as the key of each
+// Responses request; examples/chat does it with openai-go. A turn's
+// Response id is its run's id, so [Client.Wait], [Client.Entries] and
+// [Client.Cancel] work on it.
 //
 // # Typed plans
 //

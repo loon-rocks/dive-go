@@ -8,10 +8,13 @@
 //
 // # Minting tokens
 //
-// A [Signer] mints two kinds of token. A start token, from
+// A [Signer] mints three kinds of token. A start token, from
 // [Signer.Start], starts one run of one plan; its jti is the run's id. A
 // read token, from [Signer.Reader], carries scopes such as runs:read for
-// listing plans and reading, following and cancelling runs:
+// listing plans and reading, following and cancelling runs. An answer
+// token, from [Signer.Answer], answers the question a suspended run waits
+// on: it is a fresh start token for the same user whose jti is that run's
+// id, and the run's tools receive it from then on:
 //
 //	key, err := token.ParsePrivateKeyPEM(pemBytes)
 //	if err != nil {

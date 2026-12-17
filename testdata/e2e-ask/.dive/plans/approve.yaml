@@ -1,0 +1,36 @@
+version: 3
+identifier: approve
+name: Approve
+description: Asks whether to greet someone, then greets them.
+input_schema:
+  type: object
+  required: [name]
+  properties:
+    name: { type: string }
+output_schema:
+  type: object
+  required: [greeting, ok]
+  properties:
+    greeting: { type: string }
+    ok: { type: boolean }
+steps:
+  - id: approve
+    tool_name: ask
+    input:
+      prompt: "Greet {{input.name}}?"
+      outputSchema:
+        type: object
+        required: [ok]
+        properties:
+          ok: { type: boolean }
+      default: { ok: false }
+      whenUnanswered: default
+  - id: E0
+    tool_name: builtin__reshape
+    input:
+      shape:
+        greeting: "hello {{input.name}}"
+finish:
+  output:
+    greeting: "{{E0.greeting}}"
+    ok: "{{approve.answer.ok}}"

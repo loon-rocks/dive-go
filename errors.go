@@ -26,7 +26,8 @@ const (
 	// audience.
 	CodeInvalidToken Code = "invalid_token"
 	// CodeForbidden (403) means the token lacks a scope the request needs,
-	// or its plan claim differs from the plan being started.
+	// its plan claim differs from the plan being started, or an answer's
+	// token isn't the run owner's or its jti isn't the run's id.
 	CodeForbidden Code = "forbidden"
 	// CodeNotFound (404) means the plan is unknown, or the run doesn't exist
 	// or belongs to another tenant.
@@ -34,8 +35,13 @@ const (
 	// CodeIdempotencyViolation (409) means the start token's jti already
 	// started a run. See [AlreadyStartedError] and [ErrIdempotencyViolation].
 	CodeIdempotencyViolation Code = "idempotency_violation"
+	// CodeNotAsking (409) means an answer went to a run that isn't
+	// suspended, or names a question other than the one the run waits on.
+	// See [ErrNotAsking].
+	CodeNotAsking Code = "not_asking"
 	// CodeInvalidInput (422) means the run input doesn't match the plan's
-	// input schema. [APIError.Problems] lists why.
+	// input schema, or an answer doesn't match its question's schema.
+	// [APIError.Problems] lists why.
 	CodeInvalidInput Code = "invalid_input"
 	// CodeAtCapacity (429) means the process or the tenant is at its run
 	// limit. See [AtCapacityError].
@@ -56,6 +62,12 @@ const (
 // tenant. When dive serve names the run, Start returns an
 // [*AlreadyStartedError] instead.
 var ErrIdempotencyViolation = errors.New("dive: the start token's jti already started a run, and dive serve didn't name it")
+
+// ErrNotAsking matches, with [errors.Is], the error [Client.Answer]
+// returns when the run isn't suspended or waits on a question at another
+// path, as when the run was already answered. Read the run again with
+// [Client.Run] to see what it waits on now.
+var ErrNotAsking = errors.New("dive: the run isn't waiting for this answer")
 
 // APIError is an error response from dive serve. [Client] methods return
 // one when dive serve answers with an unexpected status; use [errors.As]
@@ -95,9 +107,17 @@ func (e *APIError) Error() string {
 }
 
 // Is reports whether e is an idempotency violation with no run named, so
-// that errors.Is(err, [ErrIdempotencyViolation]) matches it.
+// that errors.Is(err, [ErrIdempotencyViolation]) matches it, or a
+// [CodeNotAsking] error, so that errors.Is(err, [ErrNotAsking]) matches
+// it.
 func (e *APIError) Is(target error) bool {
-	return target == ErrIdempotencyViolation && e.Code == CodeIdempotencyViolation && e.RunID == ""
+	switch target {
+	case ErrIdempotencyViolation:
+		return e.Code == CodeIdempotencyViolation && e.RunID == ""
+	case ErrNotAsking:
+		return e.Code == CodeNotAsking
+	}
+	return false
 }
 
 // AlreadyStartedError is returned by [Client.Start] when the start token

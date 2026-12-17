@@ -14,6 +14,16 @@ type schema struct {
 	Required   []string                   `json:"required"`
 }
 
+var unused = map[string]bool{
+	"CatalogList":    true,
+	"DefinitionBody": true,
+	"LiveBody":       true,
+	"RevisionBody":   true,
+	"SaveBody":       true,
+	"SavedBody":      true,
+	"VersionList":    true,
+}
+
 func TestWireTypesMatchOpenAPI(t *testing.T) {
 	data, err := os.ReadFile("testdata/openapi.json")
 	if err != nil {
@@ -28,14 +38,16 @@ func TestWireTypesMatchOpenAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	types := map[string]any{
-		"EntryDoc":    EntryDoc{},
-		"ErrorBody":   ErrorBody{},
-		"ErrorDetail": ErrorDetail{},
-		"PlanBody":    PlanBody{},
-		"PlanList":    PlanList{},
-		"RunBody":     RunBody{},
-		"StartBody":   StartBody{},
-		"StartedBody": StartedBody{},
+		"AnswerBody":   AnswerBody{},
+		"QuestionBody": QuestionBody{},
+		"EntryDoc":     EntryDoc{},
+		"ErrorBody":    ErrorBody{},
+		"ErrorDetail":  ErrorDetail{},
+		"PlanBody":     PlanBody{},
+		"PlanList":     PlanList{},
+		"RunBody":      RunBody{},
+		"StartBody":    StartBody{},
+		"StartedBody":  StartedBody{},
 	}
 	var names []string
 	for name := range doc.Components.Schemas {
@@ -44,6 +56,9 @@ func TestWireTypesMatchOpenAPI(t *testing.T) {
 	sort.Strings(names)
 	for _, name := range names {
 		value, ok := types[name]
+		if !ok && unused[name] {
+			continue
+		}
 		if !ok {
 			t.Errorf("openapi.json has schema %s with no wire type", name)
 			continue

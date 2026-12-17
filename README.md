@@ -1,12 +1,12 @@
 # dive-go
 
-Go SDK for [Dive](https://loon.rocks) as a service. Define Dive tools as Go functions, serve them over HTTP, and start, watch and cancel plan runs on `dive serve`.
+Go SDK for [Dive](https://loon.rocks) as a service. Define Dive tools as Go functions, serve them over HTTP, and start, watch, answer and cancel plan runs on `dive serve`.
 
 ```bash
 go get github.com/loon-rocks/dive-go
 ```
 
-Go 1.23 or later, and Dive v0.20.0 or later: `kind: http` tool files and dev identities are new in v0.20.0.
+Go 1.23 or later, and Dive v0.20.0 or later: `kind: http` tool files and dev identities are new in v0.20.0. Answering questions (`Client.Answer`, the `queued` and `suspended` statuses) needs a Dive built from `main` until the next release.
 
 | Package | For |
 | --- | --- |
@@ -116,11 +116,13 @@ signer, err := token.NewSigner(privateKey, token.Issuer("https://app.example.com
 
 start, runID, err := signer.Start(token.StartClaims{Plan: "triage", Tenant: org.ID, User: user.Email, TTL: time.Hour})
 read, err := signer.Reader(token.ReadClaims{Tenant: org.ID, User: user.Email})
+answer, err := signer.Answer(token.AnswerClaims{RunID: runID, Plan: "triage", Tenant: org.ID, User: user.Email, TTL: time.Hour})
 ```
 
 - Keys: Ed25519 (EdDSA), P-256 (ES256) or RSA (RS256). `token.ParsePrivateKeyPEM` and `token.ParsePublicKeyPEM` read PEM files.
 - A start token carries `iss`, `aud`, `sub`, `tenant`, `iat`, `exp`, `plan` and a fresh UUID `jti`, which becomes the run's id. `StartClaims.Extra` adds top-level claims, such as a role.
 - A read token carries `scope`, by default `plans:read runs:read runs:cancel`.
+- An answer token has a start token's claims, but its `jti` is an existing run's id. It must be for the user who started the run. From the answer on, the run's tools receive it in place of the start token.
 - TTL defaults to one hour. Set a start token's TTL above your longest plan.
 - `token.Token` redacts itself in `fmt`, `slog` and JSON. Use `string(tok)` only where the raw value must go.
 
@@ -154,8 +156,41 @@ result, err := dive.Result[TriageResult](view)
 ```
 
 - `Entries` follows the server-sent event stream until `run_ended`. After a dropped connection it reconnects with `Last-Event-ID`, so no seq is missed or repeated. Options: `dive.After(seq)`, `dive.WithDeltas(fn)`, `dive.MaxReconnects(n)` (default 5) and `dive.ReconnectDelay(d)`.
-- `Wait` returns the final `RunView`: status, outcome, result, error and usage.
+- `Wait` returns the final `RunView`: status, outcome, result, error and usage. It also returns when an `ask` step suspends the run; see below.
 - `Cancel`, `Run`, `Plans` and `Plan` cover the rest of the API.
+
+| Status | Means | `Done()` | `Wait` |
+| --- | --- | --- | --- |
+| `running` | A process is running the run | no | keeps waiting |
+| `queued` | Waiting for any `dive serve` replica to resume it, after a shutdown, a lost process or an answer | no | keeps waiting |
+| `suspended` | Stopped at an `ask` step; `Question` says what to answer | no | returns |
+| `completed`, `failed`, `cancelled`, `interrupted` | Ended | yes | returns |
+
+### Answer questions
+
+An `ask` step suspends a run until the user who started it answers:
+
+```go
+view, err := client.Wait(ctx, read, run.ID)
+for err == nil && view.Status == dive.StatusSuspended {
+	q := view.Question
+	approval := askTheUser(q.Prompt, q.Schema, q.Default)
+	answer, err := signer.Answer(token.AnswerClaims{RunID: view.ID, Plan: view.Plan, Tenant: org.ID, User: user.Email, TTL: time.Hour})
+	if err != nil {
+		return err
+	}
+	if _, err := client.Answer(ctx, answer, view.ID, q.Path, approval); err != nil && !errors.Is(err, dive.ErrNotAsking) {
+		return err
+	}
+	view, err = client.Wait(ctx, read, run.ID)
+}
+```
+
+- `Question` has the step's `Path`, the rendered `Prompt`, the `Schema` the answer must match and its `Default`, if any. `dive serve` never applies the default on its own.
+- `Answer` returns the run as it stands, normally `queued`; a replica resumes it within seconds.
+- `Wait` returns a suspended run at once, and while following a run it stops after the `ask` entry once the run is suspended. `Entries` doesn't stop there: the stream stays open until the run ends.
+- `dive.Result` on a suspended run returns an error matching `dive.ErrSuspended`.
+- New entry kinds: `dive.KindAsk`, `dive.KindAnswer`, `dive.KindCheckpoint`, `dive.KindRunRequeued` and `dive.KindRunResumed`. Read their fields with `entry.Decode`.
 
 ### Errors
 
@@ -164,6 +199,7 @@ result, err := dive.Result[TriageResult](view)
 | `*dive.APIError` | Any error response. `Code` is a typed constant such as `dive.CodeInvalidInput`; `Problems` lists input problems. |
 | `*dive.AlreadyStartedError` | The start token already started a run. `Run` names it, so a retry after a dropped connection finds its run. |
 | `dive.ErrIdempotencyViolation` | The token's `jti` already started a run that dive serve didn't name, such as one in another tenant. Use `errors.Is`. |
+| `dive.ErrNotAsking` | `Answer` to a run that isn't suspended or waits on another path, such as one already answered. Use `errors.Is`. Other answer failures are a `CodeForbidden` (not the run's user, or a `jti` other than the run's id) or `CodeInvalidInput` (the answer doesn't match `Question.Schema`) `*dive.APIError`. |
 | `*dive.AtCapacityError` | The server or tenant is at its run limit. `RetryAfter` says when to retry. The SDK never retries a start itself. |
 
 ## Typed plan starts
@@ -180,7 +216,7 @@ run, err := p.StartFileIssue(ctx, start, plans.FileIssueInput{Title: "Login fail
 result, view, err := p.WaitFileIssue(ctx, read, run.ID)
 ```
 
-Optional properties become pointers, so an unset value is left out and the plan's default applies.
+Optional properties become pointers, so an unset value is left out and the plan's default applies. When an `ask` step suspends the run, `Wait<Plan>` returns the view with its `Question` and an error matching `dive.ErrSuspended`.
 
 ## Development
 
@@ -191,7 +227,13 @@ Optional properties become pointers, so an unset value is left out and the plan'
 | `mise run lint` | gofmt, `go vet` and staticcheck |
 | `mise run generate` | Regenerates `examples/issues` |
 | `mise run generate:check` | Fails if `examples/issues` is stale |
-| `mise run openapi:drift` | Diffs the wire types' copy of `openapi.json` against the pinned dive release |
+| `mise run openapi:drift` | Diffs the wire types' copy of `openapi.json` against dive at `DIVE_OPENAPI_REF` |
 | `mise run e2e` | Runs the client against a local `dive serve --dev-key` |
 
-`mise run e2e` needs `dive` on `PATH`. It runs `dive serve` with a temporary `HOME`, so it never touches your config or data directory.
+`mise run e2e` needs `dive` on `PATH`, or `DIVE_BIN` set to a dive binary. It runs `dive serve` with a temporary `HOME`, so it never touches your config or data directory. The answer test needs a dive built from `main` and skips otherwise:
+
+```bash
+DIVE_BIN=/path/to/dive/target/debug/dive mise run e2e
+```
+
+`DIVE_OPENAPI_REF` pins the dive commit whose `openapi.json` the wire types follow. It is a `main` commit while the SDK covers unreleased API; set it back to `DIVE_VERSION` once that API ships.

@@ -203,7 +203,7 @@ func Generate(dir, pkg string, include []string) ([]byte, error) {
 		fmt.Fprintf(&b, "func (p *Plans) Start%s(ctx context.Context, tok token.Token, in %sInput, opts ...dive.StartOption) (*dive.Run, error) {\n", p.goName, p.goName)
 		fmt.Fprintf(&b, "\treturn p.Client.Start(ctx, tok, Plan%s, in, opts...)\n}\n\n", p.goName)
 		if p.output != nil {
-			b.WriteString(docComment("", fmt.Sprintf("Wait%s waits for a run of the %s plan to end and returns its result with the run's final state. tok needs the runs:read scope. When the run ends without a result, as when it fails, Wait%s returns the final state and the error from [dive.Result]. See [dive.Client.Wait].", p.goName, p.id, p.goName)))
+			b.WriteString(docComment("", fmt.Sprintf("Wait%s waits for a run of the %s plan to end and returns its result with the run's final state. tok needs the runs:read scope. When the run ends without a result, as when it fails, Wait%s returns the final state and the error from [dive.Result]. When an ask step suspends the run, the state has its Question and the error matches [dive.ErrSuspended]; answer with [dive.Client.Answer] and wait again. See [dive.Client.Wait].", p.goName, p.id, p.goName)))
 			fmt.Fprintf(&b, "func (p *Plans) Wait%s(ctx context.Context, tok token.Token, runID string) (%sResult, *dive.RunView, error) {\n", p.goName, p.goName)
 			b.WriteString("\tview, err := p.Client.Wait(ctx, tok, runID)\n\tif err != nil {\n")
 			fmt.Fprintf(&b, "\t\treturn %sResult{}, nil, err\n\t}\n", p.goName)

@@ -1,0 +1,31 @@
+name: dive checks
+
+on:
+  pull_request:
+    paths: [".dive/**"]
+  push:
+    branches: [main]
+    paths: [".dive/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  dive-files:
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/loon-rocks/dive:v0.20.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Config, agents and plans load in the pinned image
+        run: |
+          dive version
+          dive config check
+          if [ -d .dive/agents ]; then
+            dive agent validate
+          fi
+          for plan in .dive/plans/*.yaml; do
+            [ -e "$plan" ] || continue
+            dive plan validate "$plan"
+          done

@@ -1,0 +1,41 @@
+name: dive-issues
+
+services:
+  dive:
+    image: ghcr.io/loon-rocks/dive:${DIVE_VERSION:-v0.20.0}
+    platform: linux/amd64
+    command: ["serve", "--dev-key", "--listen", "0.0.0.0:8081"]
+    working_dir: /project
+    environment:
+      HOME: /home/dive
+      APP_URL: http://app:8080
+    volumes:
+      - ./.dive:/project/.dive:ro
+      - dev-key:/home/dive/.local/share/dive/serve
+    ports:
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8081/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  app:
+    build:
+      context: ../..
+      dockerfile: examples/issues/Dockerfile
+    command: ["serve", "-listen", "0.0.0.0:8080", "-dive", "http://dive:8081"]
+    environment:
+      HOME: /home/app
+      APP_URL: http://localhost:8080
+      DIVE_URL: http://dive:8081
+    volumes:
+      - dev-key:/home/app/.local/share/dive/serve:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      dive:
+        condition: service_healthy
+
+volumes:
+  dev-key:

@@ -129,7 +129,7 @@ func DiveTools(store *Store, log *slog.Logger) *tools.Registry {
 		Description: "Creates an issue in the tenant's tracker and returns its id and URL.",
 	}, func(ctx context.Context, in CreateIssueInput) (CreateIssueOutput, error) {
 		call := tools.CallFrom(ctx)
-		log.InfoContext(ctx, "create_issue", "tenant", call.Tenant, "user", call.User, "run_id", call.RunID, "dev", call.Dev)
+		log.InfoContext(ctx, "create_issue", "tenant", call.Tenant, "user", call.User, "run_id", call.RunID, "dev", call.Dev, "reason", reason(call))
 		if role, _ := call.Claims["role"].(string); role == "viewer" {
 			return CreateIssueOutput{}, tools.Errorf("%s is a viewer in %s and can't create issues", call.User, call.Tenant)
 		}
@@ -147,7 +147,7 @@ func DiveTools(store *Store, log *slog.Logger) *tools.Registry {
 		Description: "Reads one issue by id, with the tenant it belongs to and who filed it.",
 	}, func(ctx context.Context, in GetIssueInput) (GetIssueOutput, error) {
 		call := tools.CallFrom(ctx)
-		log.InfoContext(ctx, "get_issue", "tenant", call.Tenant, "user", call.User, "run_id", call.RunID, "dev", call.Dev)
+		log.InfoContext(ctx, "get_issue", "tenant", call.Tenant, "user", call.User, "run_id", call.RunID, "dev", call.Dev, "reason", reason(call))
 		issue, err := store.Get(call.Tenant, in.ID)
 		if errors.Is(err, ErrNotFound) {
 			return GetIssueOutput{}, tools.Errorf("no issue %s in %s", in.ID, call.Tenant)
@@ -158,4 +158,11 @@ func DiveTools(store *Store, log *slog.Logger) *tools.Registry {
 		return GetIssueOutput{ID: issue.ID, Title: issue.Title, Body: issue.Body, Priority: issue.Priority, Tenant: issue.Tenant, CreatedBy: issue.CreatedBy}, nil
 	}, tools.ReadOnly())
 	return r
+}
+
+func reason(call tools.Call) string {
+	if call.Record == nil {
+		return ""
+	}
+	return call.Record.Reason
 }

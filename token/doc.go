@@ -40,6 +40,16 @@
 // The handler from the tools package does this itself when given the
 // Verifier, and passes the claims to each tool.
 //
+// # Run records
+//
+// An app can keep a [RunRecord] of each run it starts, keyed by the start
+// token's jti: who triggered the run and why. It opens the record in its
+// [RunRecords] when it mints the token and closes it when the run ends. A
+// Verifier given the records with [Verifier.WithRecords] then refuses a
+// token whose run has no open record, and returns the record in
+// [Claims.Record]. [MemoryRecords] keeps records in memory, for tests and
+// examples; implement RunRecords on the app's database for production.
+//
 // # Development keys
 //
 // dive serve --dev-key, Dive desktop and the dive CLI sign tokens with a

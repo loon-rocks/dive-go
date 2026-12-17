@@ -88,6 +88,10 @@ type Claims struct {
 	// Dev reports whether the token was verified with the development key
 	// from [Verifier.WithDev].
 	Dev bool
+
+	// Record is the run's open record, when the Verifier has
+	// [Verifier.WithRecords] and the token has a jti. It is nil otherwise.
+	Record *RunRecord
 }
 
 type config struct {

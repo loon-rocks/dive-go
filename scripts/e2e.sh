@@ -15,11 +15,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+dive_bin="${DIVE_BIN:-dive}"
 cp -R "$root/testdata/e2e/." "$work/project"
+if [ -n "${DIVE_BIN:-}" ]; then
+  cp -R "$root/testdata/e2e-ask/." "$work/project"
+fi
 mkdir -p "$work/home"
 (
   cd "$work/project"
-  HOME="$work/home" DIVE_STORAGE=memory exec dive serve --dev-key --listen "127.0.0.1:$port"
+  HOME="$work/home" DIVE_STORAGE=memory exec "$dive_bin" serve --dev-key --listen "127.0.0.1:$port"
 ) >"$work/serve.log" 2>&1 &
 pid=$!
 
@@ -34,4 +38,4 @@ curl -sf "http://127.0.0.1:$port/healthz" >/dev/null || { cat "$work/serve.log";
 cd "$root"
 DIVE_E2E_URL="http://127.0.0.1:$port" \
 DIVE_DEV_KEY="$work/home/.local/share/dive/serve/dev-key.pem" \
-  go test -race -count=1 -run TestAgainstDiveServe -v .
+  go test -race -count=1 -run 'AgainstDiveServe' -v .

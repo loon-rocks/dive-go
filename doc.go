@@ -1,6 +1,7 @@
 // Package dive is a client for the HTTP API of dive serve, the process
 // that runs Dive plans as a service. It starts plan runs, follows their
-// entries as they are written, waits for them to end, and cancels them.
+// entries as they are written, waits for them to end, answers the
+// questions they stop to ask, and cancels them.
 //
 // The packages beside it cover the rest of an app that uses Dive:
 // [github.com/loon-rocks/dive-go/token] mints the run tokens that every
@@ -44,11 +45,37 @@
 // [RunView]; [Result] decodes the plan's output. [Client.Run] reads a run
 // without waiting, and [Client.Cancel] asks dive serve to stop it.
 //
+// A run whose process shuts down or is lost goes [StatusQueued], and
+// another dive serve process resumes it; Wait and Entries keep going
+// through it.
+//
+// # Answering questions
+//
+// An ask step suspends a run until the user who started it answers. Wait
+// returns early with [StatusSuspended], and [RunView.Question] says what
+// to answer. Answer with [Client.Answer] and a fresh token from
+// [token.Signer.Answer], then wait again:
+//
+//	view, err := client.Wait(ctx, read, run.ID)
+//	for err == nil && view.Status == dive.StatusSuspended {
+//		answer, err := signer.Answer(token.AnswerClaims{RunID: view.ID, Plan: view.Plan, Tenant: "acme", User: "ada@example.com"})
+//		if err != nil {
+//			return err
+//		}
+//		if _, err := client.Answer(ctx, answer, view.ID, view.Question.Path, Approval{OK: true}); err != nil {
+//			return err
+//		}
+//		view, err = client.Wait(ctx, read, run.ID)
+//	}
+//
 // # Errors
 //
 // An error response from dive serve is an [*APIError] whose [Code] says
 // what went wrong. [*AlreadyStartedError] and [*AtCapacityError] wrap an
 // APIError for the two cases a caller usually handles on its own.
+// [ErrNotAsking] matches an answer to a run that no longer waits on that
+// question, and [ErrSuspended] the error [Result] returns for a suspended
+// run.
 //
 // # Typed plans
 //

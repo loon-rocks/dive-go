@@ -444,7 +444,7 @@ func TestEntriesForgetsTheServersRetryDelayBetweenIterations(t *testing.T) {
 func TestStatusDoneOnlyForFinalStatuses(t *testing.T) {
 	for status, want := range map[dive.Status]bool{
 		dive.StatusCompleted: true, dive.StatusFailed: true, dive.StatusCancelled: true, dive.StatusInterrupted: true,
-		dive.StatusRunning: false, "": false, "paused": false,
+		dive.StatusRunning: false, dive.StatusQueued: false, dive.StatusSuspended: false, "": false, "paused": false,
 	} {
 		if status.Done() != want {
 			t.Errorf("%q.Done() = %v", status, !want)

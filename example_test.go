@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 
 	dive "github.com/loon-rocks/dive-go"
 	"github.com/loon-rocks/dive-go/token"
@@ -89,4 +92,81 @@ func Example() {
 	// 3 step_finished
 	// 4 run_ended
 	// completed hello ada
+}
+
+func fakeAskingServe() *httptest.Server {
+	var answered atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/runs/{run}", func(w http.ResponseWriter, r *http.Request) {
+		if answered.Load() {
+			fmt.Fprintf(w, `{"id":%q,"session_id":"9c2e7a1b40d3","plan":"approve","status":"completed","outcome":"ok","result":{"greeting":"hello ada","ok":true},"first_seq":1,"last_seq":7,"cancel_requested":false,"started_at":"2026-12-17T10:00:00Z","ended_at":"2026-12-17T10:00:09Z"}`, r.PathValue("run"))
+			return
+		}
+		fmt.Fprintf(w, `{"id":%q,"session_id":"9c2e7a1b40d3","plan":"approve","status":"suspended","first_seq":1,"cancel_requested":false,"started_at":"2026-12-17T10:00:00Z","question":{"path":"step:approve","prompt":"Greet ada?","schema":{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}},"default":{"ok":false}}}`, r.PathValue("run"))
+	})
+	mux.HandleFunc("POST /v1/runs/{run}/answers", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		answered.Store(true)
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintf(w, `{"id":%q,"session_id":"9c2e7a1b40d3","plan":"approve","status":"queued","first_seq":1,"cancel_requested":false,"started_at":"2026-12-17T10:00:00Z"}`, r.PathValue("run"))
+	})
+	return httptest.NewServer(mux)
+}
+
+func ExampleClient_Answer() {
+	serve := fakeAskingServe()
+	defer serve.Close()
+	_, appKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		log.Fatal(err)
+	}
+	signer, err := token.NewSigner(appKey, token.Issuer("https://app.example.com"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	read, err := signer.Reader(token.ReadClaims{Tenant: "acme", User: "ada@example.com"})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx := context.Background()
+	client := dive.NewClient(serve.URL)
+	const runID = "5b1f0d7e-3c55-4c43-9d0a-6a3f2f9b7c10"
+	view, err := client.Wait(ctx, read, runID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for view.Status == dive.StatusSuspended {
+		q := view.Question
+		fmt.Println(q.Path, q.Prompt)
+
+		answer, err := signer.Answer(token.AnswerClaims{RunID: view.ID, Plan: view.Plan, Tenant: "acme", User: "ada@example.com"})
+		if err != nil {
+			log.Fatal(err)
+		}
+		queued, err := client.Answer(ctx, answer, view.ID, q.Path, map[string]bool{"ok": true})
+		if errors.Is(err, dive.ErrNotAsking) {
+			queued, err = client.Run(ctx, read, view.ID)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(queued.Status)
+
+		if view, err = client.Wait(ctx, read, view.ID); err != nil {
+			log.Fatal(err)
+		}
+	}
+	result, err := dive.Result[struct {
+		Greeting string `json:"greeting"`
+		OK       bool   `json:"ok"`
+	}](view)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(view.Status, result.Greeting, result.OK)
+	// Output:
+	// step:approve Greet ada?
+	// queued
+	// completed hello ada true
 }

@@ -75,7 +75,10 @@ func (p *Plans) StartTriage(ctx context.Context, tok token.Token, in TriageInput
 // WaitTriage waits for a run of the triage plan to end and returns its
 // result with the run's final state. tok needs the runs:read scope. When
 // the run ends without a result, as when it fails, WaitTriage returns the
-// final state and the error from [dive.Result]. See [dive.Client.Wait].
+// final state and the error from [dive.Result]. When an ask step suspends
+// the run, the state has its Question and the error matches
+// [dive.ErrSuspended]; answer with [dive.Client.Answer] and wait again.
+// See [dive.Client.Wait].
 func (p *Plans) WaitTriage(ctx context.Context, tok token.Token, runID string) (TriageResult, *dive.RunView, error) {
 	view, err := p.Client.Wait(ctx, tok, runID)
 	if err != nil {

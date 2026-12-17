@@ -73,6 +73,35 @@ type ReadClaims struct {
 	Extra map[string]any
 }
 
+// AnswerClaims are the claims of an answer token, for [Signer.Answer].
+type AnswerClaims struct {
+	// RunID is the id of the suspended run, which becomes the token's jti.
+	// It is required.
+	RunID string
+
+	// Plan is the identifier of the plan the run executes, as
+	// [dive.RunView.Plan] reports it. It is required, because the run's
+	// tools receive this token in place of the start token.
+	//
+	// [dive.RunView.Plan]: https://pkg.go.dev/github.com/loon-rocks/dive-go#RunView
+	Plan string
+
+	// Tenant is the run's tenant. It is required.
+	Tenant string
+
+	// User must be the user who started the run, the sub claim of its start
+	// token. It is required.
+	User string
+
+	// TTL is how long the token is valid. Make it longer than the rest of
+	// the run takes, since the run's tool calls carry this token from the
+	// answer on. Zero means [DefaultTTL].
+	TTL time.Duration
+
+	// Extra adds claims to the token, as [StartClaims.Extra] does.
+	Extra map[string]any
+}
+
 // NewSigner returns a Signer that signs with key: an [ed25519.PrivateKey]
 // (EdDSA), an [*ecdsa.PrivateKey] on P-256 (ES256) or an
 // [*rsa.PrivateKey] (RS256). [ParsePrivateKeyPEM] reads one from a PEM
@@ -122,6 +151,31 @@ func (s *Signer) Start(c StartClaims) (Token, string, error) {
 		return "", "", err
 	}
 	return tok, runID, nil
+}
+
+// Answer mints a token that answers the question a suspended run waits
+// on, for [dive.Client.Answer]. It carries the same claims as a start
+// token, except that its jti is c.RunID rather than a new id: dive serve
+// accepts an answer only with a fresh token whose jti is the run's id and
+// whose sub is the run's user. The run then sends this token to its tools
+// in place of the start token. Answer fails when c.RunID, c.Plan,
+// c.Tenant or c.User is empty or c.Extra names a reserved claim.
+//
+// [dive.Client.Answer]: https://pkg.go.dev/github.com/loon-rocks/dive-go#Client.Answer
+func (s *Signer) Answer(c AnswerClaims) (Token, error) {
+	if strings.TrimSpace(c.RunID) == "" {
+		return "", errors.New("token: an answer token needs a RunID")
+	}
+	if strings.TrimSpace(c.Plan) == "" {
+		return "", errors.New("token: an answer token needs a Plan")
+	}
+	claims, err := s.base(c.Tenant, c.User, c.TTL, c.Extra)
+	if err != nil {
+		return "", err
+	}
+	claims["plan"] = c.Plan
+	claims["jti"] = c.RunID
+	return s.sign(claims)
 }
 
 // Reader mints a read token, which lists plans and reads, follows and

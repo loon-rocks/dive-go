@@ -71,14 +71,25 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 }
 
 // Status is the state of a run, as [Run.Status] and [RunView.Status]
-// report it. A run starts as [StatusRunning] and ends with one of the
-// other statuses.
+// report it. A run starts as [StatusRunning], may move between
+// [StatusRunning], [StatusQueued] and [StatusSuspended], and ends with one
+// of the statuses for which [Status.Done] is true.
 type Status string
 
 // The statuses of a run.
 const (
-	// StatusRunning means the run is still going.
+	// StatusRunning means a dive serve process is running the run.
 	StatusRunning Status = "running"
+	// StatusQueued means the run is waiting for a dive serve process to
+	// resume it: after a shutdown, after the process holding it was lost,
+	// or after an answer. Any replica picks it up; nothing is needed from
+	// the caller.
+	StatusQueued Status = "queued"
+	// StatusSuspended means the run stopped at an ask step and waits for its
+	// user's answer. [RunView.Question] says what to answer; send it with
+	// [Client.Answer]. A suspended run stays suspended until it is answered
+	// or cancelled.
+	StatusSuspended Status = "suspended"
 	// StatusCompleted means the run finished. [RunView.Outcome] says how.
 	StatusCompleted Status = "completed"
 	// StatusFailed means the run stopped on an error. [RunView.Error] has
@@ -87,14 +98,14 @@ const (
 	// StatusCancelled means the run stopped after [Client.Cancel].
 	StatusCancelled Status = "cancelled"
 	// StatusInterrupted means the process running the run stopped or crashed
-	// before the run finished.
+	// before the run finished, and the run couldn't be resumed.
 	StatusInterrupted Status = "interrupted"
 )
 
 // Done reports whether s is a final status: [StatusCompleted],
 // [StatusFailed], [StatusCancelled] or [StatusInterrupted]. It is false
-// for [StatusRunning], the empty string and statuses this package
-// doesn't define.
+// for [StatusRunning], [StatusQueued], [StatusSuspended], the empty string
+// and statuses this package doesn't define.
 func (s Status) Done() bool {
 	switch s {
 	case StatusCompleted, StatusFailed, StatusCancelled, StatusInterrupted:
@@ -223,16 +234,52 @@ type RunView struct {
 
 	// EndedAt is when the run ended, or nil while it is going.
 	EndedAt *time.Time
+
+	// Question is what a [StatusSuspended] run waits on, or nil for a run
+	// in any other status.
+	Question *Question
 }
+
+// Question is the question of an ask step that suspended a run, as
+// [RunView.Question] reports it. Answer it with [Client.Answer].
+type Question struct {
+	// Path is where in the run the ask step is, such as "step:approve".
+	// [Client.Answer] sends it back to name the question it answers.
+	Path string
+
+	// Prompt is the question, rendered with the run's values.
+	Prompt string
+
+	// Schema is the JSON Schema an answer must match.
+	Schema json.RawMessage
+
+	// Default is the step's default answer as JSON, or nil when it has
+	// none. dive serve never applies it on its own; send it with
+	// [Client.Answer] to accept it.
+	Default json.RawMessage
+}
+
+// ErrSuspended matches, with [errors.Is], the error [Result] returns for a
+// run with [StatusSuspended]: the run has no result yet because it waits
+// for an answer to [RunView.Question].
+var ErrSuspended = errors.New("dive: the run is suspended, waiting for an answer")
 
 // Result decodes the result of a run into a T with [encoding/json].
 // It returns an error when view is nil, when the run has no result,
 // for example because it failed or is still going, and when the result
-// doesn't decode into a T.
+// doesn't decode into a T. For a suspended run the error matches
+// [ErrSuspended].
 func Result[T any](view *RunView) (T, error) {
 	var out T
 	if view == nil {
 		return out, errors.New("dive: no run to read a result from")
+	}
+	if view.Status == StatusSuspended {
+		path := ""
+		if view.Question != nil {
+			path = " at " + view.Question.Path
+		}
+		return out, fmt.Errorf("%w: run %s asks%s", ErrSuspended, view.ID, path)
 	}
 	if len(view.Result) == 0 || string(view.Result) == "null" {
 		return out, fmt.Errorf("dive: run %s has no result (status %s)", view.ID, view.Status)
@@ -384,10 +431,11 @@ func (c *Client) Run(ctx context.Context, tok token.Token, runID string) (*RunVi
 // Cancel asks dive serve to stop a run after the tool call in progress,
 // and returns the run as it stands. tok needs the runs:cancel scope.
 //
-// Cancel doesn't wait for the run to stop: the returned view usually
-// still has [StatusRunning] with CancelRequested set. Call [Client.Wait]
-// to see the run end with [StatusCancelled]. Cancelling a finished run
-// leaves it as it is.
+// A queued or suspended run ends with [StatusCancelled] at once. For a
+// running run Cancel doesn't wait for it to stop: the returned view
+// usually still has [StatusRunning] with CancelRequested set. Call
+// [Client.Wait] to see the run end with [StatusCancelled]. Cancelling a
+// finished run leaves it as it is.
 func (c *Client) Cancel(ctx context.Context, tok token.Token, runID string) (*RunView, error) {
 	return c.runView(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/cancel", tok, http.StatusAccepted)
 }
@@ -400,27 +448,125 @@ func (c *Client) runView(ctx context.Context, method, path string, tok token.Tok
 	return viewFrom(body)
 }
 
-// Wait blocks until a run ends and returns its final state. tok needs
-// the runs:read scope.
+// Answer answers the question a suspended run waits on, and returns the
+// run as it stands, normally [StatusQueued]: a dive serve process resumes
+// it within seconds. Follow it on with [Client.Wait] or [Client.Entries].
 //
-// If the run has already ended, Wait returns at once. Otherwise it
-// follows the run's entries with [Client.Entries], passing opts, until
-// the run_ended entry, then reads the run again. Wait returns the first
-// error Entries yields, including ctx's error when ctx is done.
+// path is the [Question.Path] of [RunView.Question]. Answer encodes
+// answer with [encoding/json]; it must match [Question.Schema]. A nil
+// answer is an error, since dive serve needs one.
+//
+// tok is a fresh token for the run, from [token.Signer.Answer]: its sub
+// must be the user who started the run, its tenant the run's tenant and
+// its jti the run's id. From then on the run's tools receive it as the
+// run's token, so give it a TTL that covers the rest of the run.
+//
+// The errors are [*APIError] values. One matching [ErrNotAsking] means
+// the run isn't suspended or waits on a question at another path, as when
+// someone else answered first. [CodeInvalidInput] means the answer
+// doesn't match the schema, with Problems saying why, and
+// [CodeForbidden] that tok isn't the run owner's or its jti isn't the
+// run's id.
+func (c *Client) Answer(ctx context.Context, tok token.Token, runID, path string, answer any) (*RunView, error) {
+	if answer == nil {
+		return nil, errors.New("dive: Answer needs an answer")
+	}
+	var body wire.RunBody
+	if err := c.call(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/answers", tok, wire.AnswerBody{Path: &path, Answer: answer}, http.StatusAccepted, &body); err != nil {
+		return nil, err
+	}
+	return viewFrom(body)
+}
+
+const (
+	askPollFirst = 50 * time.Millisecond
+	askPollMax   = time.Second
+)
+
+// Wait blocks until a run ends or is suspended, and returns its state
+// then. tok needs the runs:read scope.
+//
+// A returned view with [StatusSuspended] is a stop the caller must act
+// on: the run waits for an answer to [RunView.Question], which
+// [Client.Answer] sends; call Wait again after answering. Every other
+// returned view has a status for which [Status.Done] is true. Wait keeps
+// going through [StatusQueued], while a run waits for a process to resume
+// it.
+//
+// If the run has already ended or is suspended, Wait returns at once.
+// Otherwise it follows the run's entries with [Client.Entries], passing
+// opts, until the run_ended entry, then reads the run again. After an
+// entry of kind [KindAsk] it also reads the run until it is suspended or
+// the stream moves on. Wait returns the first error Entries yields,
+// including ctx's error when ctx is done. A [WithDeltas] function runs on
+// a goroutine of Wait's own, never after Wait returns.
 func (c *Client) Wait(ctx context.Context, tok token.Token, runID string, opts ...EntriesOption) (*RunView, error) {
 	view, err := c.Run(ctx, tok, runID)
 	if err != nil {
 		return nil, err
 	}
-	if view.Status.Done() {
+	if view.Status.Done() || view.Status == StatusSuspended {
 		return view, nil
 	}
-	for _, err := range c.Entries(ctx, tok, runID, opts...) {
-		if err != nil {
-			return nil, err
+	streamCtx, stop := context.WithCancel(ctx)
+	type item struct {
+		entry Entry
+		err   error
+	}
+	items := make(chan item)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		defer close(items)
+		for entry, err := range c.Entries(streamCtx, tok, runID, opts...) {
+			select {
+			case items <- item{entry, err}:
+			case <-streamCtx.Done():
+				return
+			}
+		}
+	}()
+	defer func() {
+		stop()
+		<-finished
+	}()
+	var poll *time.Timer
+	var pollC <-chan time.Time
+	delay := askPollFirst
+	stopPoll := func() {
+		if poll != nil {
+			poll.Stop()
+		}
+		poll, pollC = nil, nil
+	}
+	defer stopPoll()
+	for {
+		select {
+		case it, ok := <-items:
+			if !ok {
+				return c.Run(ctx, tok, runID)
+			}
+			if it.err != nil {
+				return nil, it.err
+			}
+			stopPoll()
+			if it.entry.Kind == KindAsk {
+				delay = askPollFirst
+				poll = time.NewTimer(0)
+				pollC = poll.C
+			}
+		case <-pollC:
+			view, err := c.Run(ctx, tok, runID)
+			if err != nil {
+				return nil, err
+			}
+			if view.Status == StatusSuspended || view.Status.Done() {
+				return view, nil
+			}
+			poll.Reset(delay)
+			delay = min(delay*2, askPollMax)
 		}
 	}
-	return c.Run(ctx, tok, runID)
 }
 
 func viewFrom(b wire.RunBody) (*RunView, error) {
@@ -448,6 +594,9 @@ func viewFrom(b wire.RunBody) (*RunView, error) {
 			return nil, fmt.Errorf("dive: decoding the usage of run %s: %w", b.ID, err)
 		}
 		v.Usage = &u
+	}
+	if b.Question != nil {
+		v.Question = &Question{Path: b.Question.Path, Prompt: b.Question.Prompt, Schema: present(b.Question.Schema), Default: present(b.Question.Default)}
 	}
 	if b.StartedAt != "" {
 		t, err := time.Parse(time.RFC3339, b.StartedAt)
